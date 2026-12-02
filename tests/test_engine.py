@@ -1,4 +1,5 @@
 """Сверка расчётного движка с эталоном (лист 5 дата-пака, допуск ±5%) и проверка импорта."""
+import copy
 import csv
 import io
 import os
@@ -138,3 +139,32 @@ def test_simulator(ent):
     assert cheaper["delta_profit"] > 0
     one_shift = simulate(ent, {"shifts": 1})
     assert one_shift["scenario"]["output"] < base["scenario"]["output"]
+
+
+def test_reverse_journal_keeps_maintenance_and_weekly_oee(ent):
+    original = analyze(ent)
+    reversed_result = analyze({**ent, "journal": list(reversed(ent["journal"]))})
+    assert reversed_result["wear"] == original["wear"]
+    assert reversed_result["wear"]["remaining_hours"] == 15
+    assert reversed_result["kpis"]["oee_last_week"] == original["kpis"]["oee_last_week"]
+
+
+@pytest.mark.parametrize("reading", [0, 810, None])
+def test_metered_steam_and_forecast_baseline(ent, reading):
+    changed = copy.deepcopy(ent)
+    changed["journal"][0]["kwh_steam"] = reading
+    a = analyze(changed)
+    chamber = next(n for n in a["unit_economics"]["energy_by_node"] if n.get("id") == "node_3_steam_chamber")
+    expected_kwh = 17820 - 405 + (405 if reading is None else reading)
+    assert chamber["kwh"] == pytest.approx(expected_kwh)
+    assert chamber["cost"] == pytest.approx(expected_kwh * 40.19)
+    s = simulate(changed, {})
+    assert s["baseline"]["profit"] == pytest.approx(a["unit_economics"]["profit"], abs=0.01, rel=0)
+    assert s["delta_profit"] == 0
+
+
+def test_manual_scrap_deducted_once():
+    ent = blank_enterprise()
+    ent["economics"].update(nominal_output_per_day=1000, defect_norm=0.02, price_per_unit=100)
+    result = analyze(ent)["unit_economics"]
+    assert (result["fact"], result["good"], result["revenue"]) == (22000, 21560, 2156000)

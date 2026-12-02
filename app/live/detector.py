@@ -97,15 +97,19 @@ def detect(ent: dict, node: dict, m: dict) -> list[dict]:
 
 def resolve_enterprise(payload: dict) -> dict | None:
     slug = payload.get("enterprise_id")
-    ent = storage.enterprise_by_slug(slug) if slug else None
-    return ent or storage.latest_enterprise()
+    if not isinstance(slug, str) or not slug.strip():
+        raise TelemetryError("Укажите enterprise_id предприятия.")
+    if slug == "astana-beton-prom":
+        # Постоянный адрес демо из эмулятора организаторов, включая старые базы.
+        return storage.enterprise_by_slug("astanabetonprom", owner_email="demo@qaztwin.kz")
+    return storage.enterprise_by_slug(slug)
 
 
 def ingest(payload: dict, ent: dict | None = None) -> dict:
     p = validate_payload(payload)
     ent = ent or resolve_enterprise(p)
     if not ent:
-        raise TelemetryError("Нет ни одного предприятия: сначала войдите и создайте двойник.")
+        raise TelemetryError("По enterprise_id не найдено однозначное предприятие. Проверьте адрес подключения.")
     node = next((n for n in ent.get("nodes", []) if n.get("id") == p["node_id"]), None)
     if node is None:
         ids = ", ".join(n.get("id", "?") for n in ent.get("nodes", []))

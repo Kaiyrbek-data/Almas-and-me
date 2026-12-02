@@ -32,6 +32,7 @@ def _context(ent: dict) -> dict:
     base_shifts = int(sched.get("shifts", 2))
     shift_hours = float(sched.get("shift_hours", 8))
     nominal_day = float(econ.get("nominal_output_per_day") or 0) or safe_div(a["kpis"]["output_fact"], days)
+    nominal_day = max(nominal_day, safe_div(a["unit_economics"]["fact"], days))
     rate = safe_div(nominal_day, base_shifts * shift_hours)  # практический темп линии, ед./ч
     fact = a["unit_economics"]["fact"]
     steam = find_node(ent, "steam_chamber")
@@ -69,12 +70,12 @@ def baseline_params(ent: dict, ctx: dict | None = None) -> dict:
         idle = safe_div(js["idle_hours"], js["days"]) if js.get("idle_hours") is not None else float(steam.get("idle_hours_per_day") or 0)
     return {
         "raw_cost": float(econ.get("raw_cost_per_unit") or 0),
-        "order_volume": round(ctx["fact"]),
+        "order_volume": ctx["fact"],
         "shifts": ctx["base_shifts"],
         "downtime_hours": 0.0,
-        "defect_pct": round(ctx["a"]["unit_economics"]["defect_rate"] * 100, 1),
+        "defect_pct": ctx["a"]["unit_economics"]["defect_rate"] * 100,
         "night_cycles": night_now,
-        "idle_hours": round(idle, 2),
+        "idle_hours": idle,
         "price": float(econ.get("price_per_unit") or 0),
     }
 
@@ -103,7 +104,15 @@ def limits(ent: dict, ctx: dict, base: dict) -> dict:
     }
 
 
-def _run(ent: dict, ctx: dict, p: dict) -> dict:
+def _energy_forecast(modeled: float, calibration: tuple[float, float] | None) -> float:
+    if calibration is None:
+        return modeled
+    observed, baseline = calibration
+    # Если в базе модель дала ноль, измеренную нагрузку считаем постоянной.
+    return modeled * observed / baseline if baseline > 0 else observed + modeled
+
+
+def _run(ent: dict, ctx: dict, p: dict, calibration: dict | None = None) -> dict:
     tariff = Tariff.from_dict(ent.get("tariffs", {}))
     days, sh = ctx["days"], ctx["shift_hours"]
     shifts = int(max(1, min(3, round(p["shifts"]))))
@@ -134,7 +143,9 @@ def _run(ent: dict, ctx: dict, p: dict) -> dict:
         sd = steam_day_cost(steam, ent_s, tariff, night_cycles=int(p["night_cycles"]), cycles=cycles,
                             idle_hours=float(p["idle_hours"]))
         e_steam = sd["total"] * days
-    energy = e_main + e_other + e_steam
+    calibration = calibration or {}
+    e_steam = _energy_forecast(e_steam, calibration.get("steam"))
+    energy = _energy_forecast(e_main + e_other, calibration.get("line")) + e_steam
     payroll = ctx["payroll"] * safe_div(shifts, ctx["base_shifts"], 1.0)
     fixed = payroll + ctx["indirect"]
     total = raw + energy + fixed
@@ -169,8 +180,16 @@ def simulate(ent: dict, params: dict | None = None) -> dict:
     ctx = _context(ent)
     base_p = baseline_params(ent, ctx)
     p = {**base_p, **{k: float(v) for k, v in (params or {}).items() if k in base_p and v is not None}}
-    base = _run(ent, ctx, base_p)
-    scen = _run(ent, ctx, p)
+    # Привязываем прогноз к фактической стоимости из журнала по двум группам.
+    # При смене графика модель применяет новые тарифы и меняет число циклов.
+    model = _run(ent, ctx, base_p)
+    actual = ctx["a"]["unit_economics"]
+    steam_id = ctx["steam"]["id"] if ctx["steam"] else None
+    chamber = sum(row["cost"] for row in actual["energy_by_node"] if steam_id and row.get("id") == steam_id)
+    calibration = {"steam": (chamber, model["energy_steam"]),
+                   "line": (actual["energy"] - chamber, model["energy"] - model["energy_steam"])}
+    base = _run(ent, ctx, base_p, calibration)
+    scen = _run(ent, ctx, p, calibration)
     top = max(scen["capacity"], base["capacity"], float(p["order_volume"])) or 1
     curve = []
     for i in range(11):

@@ -72,3 +72,26 @@ def test_passport_offline():
 def test_unauthorized():
     c = TestClient(app)
     assert c.get("/api/analysis").status_code == 401
+
+
+def test_empty_tariff_is_rejected_without_changing_profile():
+    client.post("/api/demo-login")
+    before = client.get("/api/enterprise").json()["enterprise"]["tariffs"]
+    response = client.put("/api/enterprise", json={"tariffs": {"day": None}})
+    assert response.status_code == 422 and "Дневной тариф" in response.json()["error"]
+    assert client.get("/api/enterprise").json()["enterprise"]["tariffs"] == before
+    assert client.get("/api/analysis").status_code == 200
+
+
+def test_emulator_only_targets_its_demo_plant():
+    client.post("/api/demo-login")
+    demo = client.get("/api/enterprise").json()["enterprise"]
+    # Ещё один кабинет импортировал тот же дата-пак.
+    other = TestClient(app)
+    assert other.post("/api/register", json={"email": "second@example.test", "password": "test-password"}).is_success
+    eid = other.post("/api/enterprises", json={"from_datapack": True}).json()["id"]
+    assert client.post("/webhook", json=ALARM).json()["status"] == "critical"
+    assert client.get(f"/api/live?eid={demo['id']}").json()["nodes"]
+    for wrong in (None, "unknown-plant", demo["slug"]):
+        assert client.post("/webhook", json={**NORMAL, "enterprise_id": wrong}).status_code == 400
+    assert other.get(f"/api/live?eid={eid}").json()["nodes"] == {}

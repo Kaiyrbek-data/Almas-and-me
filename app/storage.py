@@ -126,17 +126,15 @@ def delete_enterprise(eid: int, uid: int):
         c.execute("DELETE FROM enterprises WHERE id=? AND user_id=?", (eid, uid))
 
 
-def enterprise_by_slug(slug: str) -> dict | None:
-    """Для webhook: последнее обновлённое предприятие с этим slug."""
+def enterprise_by_slug(slug: str, owner_email: str | None = None) -> dict | None:
+    query = "SELECT e.id FROM enterprises e JOIN users u ON u.id=e.user_id WHERE e.slug=?"
+    args = (slug,)
+    if owner_email:
+        query += " AND u.email=?"
+        args += (owner_email,)
     with _conn() as c:
-        r = c.execute("SELECT id FROM enterprises WHERE slug=? ORDER BY updated DESC LIMIT 1", (slug,)).fetchone()
-    return get_enterprise(r["id"]) if r else None
-
-
-def latest_enterprise() -> dict | None:
-    with _conn() as c:
-        r = c.execute("SELECT id FROM enterprises ORDER BY updated DESC LIMIT 1").fetchone()
-    return get_enterprise(r["id"]) if r else None
+        rows = c.execute(query + " LIMIT 2", args).fetchall()
+    return get_enterprise(rows[0]["id"]) if len(rows) == 1 else None
 
 
 def update_enterprise_raw(eid: int, data: dict):

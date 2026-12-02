@@ -108,8 +108,14 @@ async function loadEnterprise() {
   S.templates = r.templates;
   S.industries = r.industries;
   S.sim = null; S.simParams = {};
-  await refreshAnalysis();
-  setTab(S.tab);
+  try {
+    await refreshAnalysis();
+    setTab(S.tab);
+  } catch (err) {
+    S.analysis = null;
+    setTab("chain");
+    toast(err.message, "err");
+  }
 }
 
 async function refreshAnalysis() {
@@ -118,6 +124,7 @@ async function refreshAnalysis() {
 
 function setTab(tab) {
   if (tab === "new") { stopLive(); return renderNewEnterprise(); }
+  if (!S.analysis && !["data", "chain"].includes(tab)) tab = "chain";
   S.tab = tab;
   $$("#tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".view").forEach(v => v.classList.add("hidden"));
@@ -392,6 +399,12 @@ function drawNodeEditor() {
 
 async function saveEnterprise() {
   const e = S.ent;
+  const auxOnly = ["metal_fabrication", "flour_mill"].includes($("#p-industry").value)
+    && Object.keys(e.aux || {}).length && !e.journal?.length;
+  for (const input of $$('[data-sec="schedule"], [data-sec="tariffs"]')) {
+    input.required = !(auxOnly && ["day", "night"].includes(input.dataset.key));
+    if (!input.reportValidity()) return;
+  }
   const body = { name: $("#p-name").value, industry: $("#p-industry").value, product_unit: $("#p-unit").value,
                  schedule: { ...e.schedule }, tariffs: { ...e.tariffs }, economics: { ...e.economics }, nodes: S.editNodes };
   $$("[data-sec]").forEach(inp => { body[inp.dataset.sec][inp.dataset.key] = inp.value === "" ? null : inp.value; });
@@ -588,8 +601,8 @@ function updateSliderLabels() {
   Object.keys(sim.labels).forEach(k => {
     const inp = $(`#s-${k}`); if (!inp) return;
     const l = sim.labels[k];
-    $(`#sv-${k}`).textContent = `${fmt(+inp.value, 2)} ${l.unit.replace("ед.", sim.unit)}`;
-    inp.closest(".slider").classList.toggle("changed", +inp.value !== +sim.baseline_params[k]);
+    $(`#sv-${k}`).textContent = `${fmt(S.simParams[k] ?? sim.params[k], 2)} ${l.unit.replace("ед.", sim.unit)}`;
+    inp.closest(".slider").classList.toggle("changed", (S.simParams[k] ?? sim.params[k]) !== sim.baseline_params[k]);
   });
 }
 
@@ -665,7 +678,7 @@ function renderLive() {
         <p class="small">Webhook двойника (REST, JSON):</p><div class="code">POST ${origin}/webhook</div>
         <p class="small">Эмулятор организаторов (из папки Breakthrough):</p>
         <div class="code">python tools/iot_emulator.py --url ${origin}/webhook --interval 2</div>
-        <p class="small muted">enterprise_id в пакете: <b id="live-slug"></b>. Если такого предприятия нет — поток идёт в последнее изменённое.</p></div>
+        <p class="small muted">enterprise_id в пакете: <b id="live-slug"></b>. Неизвестный или неоднозначный адрес отклоняется.</p></div>
       <div class="panel"><h2>Коннекторы Pro (архитектурный задел)</h2>
         <div class="grid g3">
           <div class="connector"><b>IoT-датчики</b><div class="small">REST webhook — <span class="badge ok">работает</span><br>MQTT / АСКУЭ — через шлюз в webhook</div></div>

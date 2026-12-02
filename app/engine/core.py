@@ -31,6 +31,7 @@ def journal_stats(journal: list[dict]) -> dict:
     rows = [r for r in journal if r.get("fact") is not None]
     if not rows:
         return {"rows": 0}
+    rows.sort(key=lambda r: (str(r.get("date")), shift_index(r.get("shift"))))
     days = OrderedDict()
     for r in rows:
         days.setdefault(str(r.get("date")), []).append(r)
@@ -130,10 +131,11 @@ def energy_month(ent: dict, js: dict, tariff: Tariff) -> dict:
     prod_rate = sum(blended_rate(s, hours, tariff) * hours for s in starts) / max(1e-9, hours * len(starts))
     by_node, kwh_total, cost_total = [], 0.0, 0.0
     journal_main_done = False
+    journal_steam = find_node(ent, "steam_chamber")
     for node in ent.get("nodes", []):
         kind = node.get("kind")
         kw = float(node.get("power_kw") or 0)
-        if kind in ("raw", "warehouse") or kw <= 0:
+        if kind in ("raw", "warehouse"):
             continue
         if kind in ("mixer", "press") and js.get("kwh_main") is not None:
             if journal_main_done:
@@ -147,12 +149,41 @@ def energy_month(ent: dict, js: dict, tariff: Tariff) -> dict:
                     cost += float(r.get("kwh_main") or 0) * blended_rate(s, hours, tariff)
             names = [n.get("name") for n in ent["nodes"] if n.get("kind") in ("mixer", "press")]
             kwh = js["kwh_main"]
-            by_node.append({"node": " + ".join(names), "kwh": kwh, "cost": cost, "source": "журнал"})
+            by_node.append({"kind": "main", "node": " + ".join(names), "kwh": kwh, "cost": cost, "source": "журнал"})
         elif kind == "steam_chamber":
             d = steam_day_cost(node, ent, tariff)
             kwh = (d["cycles_kwh"] + d["idle_kwh"]) * days
             cost = d["total"] * days
-            by_node.append({"node": node.get("name"), "kwh": kwh, "cost": cost, "source": "паспорт × график"})
+            source = "паспорт × график"
+            if node is journal_steam and js.get("kwh_steam") is not None:
+                # Показание смены включает циклы и прогрев. Подменяем только
+                # измеренные смены; для пропусков сохраняем паспортную оценку.
+                layout = steam_layout(node, ent)
+                shift_kwh = [d["idle_kwh"] / len(starts) for _ in starts]
+                idle_h = float(node.get("idle_hours_per_day") or 0) / len(starts)
+                shift_cost = [interval_cost(kw, s - idle_h, idle_h, tariff) for s in starts]
+                for s in layout["starts"]:
+                    i = min(int(((s - starts[0]) % 24) / hours), len(starts) - 1)
+                    power = steam_cycle_kw(node)
+                    shift_kwh[i] += power * layout["cycle_hours"]
+                    shift_cost[i] += interval_cost(power, s, layout["cycle_hours"], tariff)
+                measured = [0] * len(starts)
+                kwh = cost = 0.0
+                for rows in js["per_day"].values():
+                    for r in rows:
+                        reading = r.get("kwh_steam")
+                        if reading is None:
+                            continue
+                        i = min(shift_index(r["shift"]) - 1, len(starts) - 1)
+                        rate = safe_div(shift_cost[i], shift_kwh[i], blended_rate(starts[i], hours, tariff))
+                        kwh += reading
+                        cost += reading * rate
+                        measured[i] += 1
+                missing = [max(0, days - count) for count in measured]
+                kwh += sum(count * amount for count, amount in zip(missing, shift_kwh))
+                cost += sum(count * amount for count, amount in zip(missing, shift_cost))
+                source = "журнал + паспорт" if any(missing) else "журнал"
+            by_node.append({"id": node["id"], "node": node.get("name"), "kwh": kwh, "cost": cost, "source": source})
         else:
             kwh = kw * hours * len(starts) * days
             cost = kwh * prod_rate
@@ -324,7 +355,7 @@ def analyze(ent: dict) -> dict:
 
     # Энергия, OEE, загрузка, юнит-экономика ----------------------------------------
     energy = energy_month(ent, js, tariff)
-    fact = js["fact"] if has_journal else nominal_month * (1 - norm)
+    fact = js["fact"] if has_journal else nominal_month
     defect_units = js["defect"] if has_journal else fact * norm
     good = fact - defect_units
     raw_total = fact * raw_cost
@@ -349,7 +380,7 @@ def analyze(ent: dict) -> dict:
 
     planned_cost = float(econ.get("planned_cost_per_unit") or 0)
     if planned_cost and nominal_month:
-        energy_nominal = energy["cost"] * safe_div(nominal_month, fact, 1.0)
+        energy_nominal = energy_month(ent, {}, tariff)["cost"]
         indirect = max(0.0, planned_cost * nominal_month - raw_cost * nominal_month - energy_nominal - payroll)
     else:
         indirect = float(econ.get("indirect_month") or 0)

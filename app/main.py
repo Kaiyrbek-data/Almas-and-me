@@ -210,6 +210,19 @@ def validate_enterprise(data: dict) -> dict:
             if f in part:
                 part[f] = _coerce(part[f], lo, hi, f"{SECTION_RU[sec]} → {f}", errors)
         data[sec] = part
+    aux_only = (data.get("industry") in ("metal_fabrication", "flour_mill")
+                and data.get("aux") and not data.get("journal"))
+    for key, label in {"shifts": "Смен в сутки", "shift_hours": "Длительность смены",
+                       "first_shift_start": "Начало смены", "days_per_month": "Рабочих дней"}.items():
+        if data["schedule"].get(key) is None:
+            errors.append(f"Заполните поле «{label}».")
+    for key, label in {"day": "Дневной тариф", "night": "Ночной тариф",
+                       "day_start": "Начало дневной зоны", "day_end": "Конец дневной зоны"}.items():
+        if data["tariffs"].get(key) is None and not (aux_only and key in ("day", "night")):
+            errors.append(f"Заполните поле «{label}».")
+    start, end = (data["tariffs"].get(k) for k in ("day_start", "day_end"))
+    if start is not None and end is not None and start >= end:
+        errors.append("Конец дневной зоны должен быть позже её начала.")
     if "defect_norm" in data["economics"] and data["economics"]["defect_norm"] is not None \
             and data["economics"]["defect_norm"] > 0.99:
         errors.append("Норма брака указывается долей (0,02 = 2%).")
@@ -248,7 +261,7 @@ async def put_ent(request: Request, body: dict, eid: int | None = Query(None)):
     merged = copy.deepcopy(ent)
     for k in ("name", "industry", "product_unit", "schedule", "tariffs", "economics", "nodes"):
         if k in body:
-            merged[k] = body[k]
+            merged[k] = ({**ent[k], **body[k]} if k in NUM_FIELDS and isinstance(body[k], dict) else body[k])
     merged = validate_enterprise(merged)
     merged["slug"] = merged.get("slug") or slugify(merged["name"])
     storage.save_enterprise(uid, merged, ent["id"])
@@ -310,13 +323,13 @@ async def passport_apply(request: Request, body: dict, eid: int | None = Query(N
 @app.get("/api/analysis")
 async def analysis(request: Request, eid: int | None = Query(None)):
     ent = current_enterprise(request, eid)
-    return round_floats(analyze_any(ent))
+    return round_floats(analyze_any(validate_enterprise(ent)))
 
 
 @app.get("/api/advice")
 async def advice(request: Request, eid: int | None = Query(None)):
     ent = current_enterprise(request, eid)
-    return round_floats(advisor.advise(analyze_any(ent)))
+    return round_floats(advisor.advise(analyze_any(validate_enterprise(ent))))
 
 
 @app.post("/api/simulate")
@@ -324,7 +337,7 @@ async def simulate_api(request: Request, body: dict, eid: int | None = Query(Non
     ent = current_enterprise(request, eid)
     if ent.get("industry") != "concrete_jbi" and not ent.get("journal"):
         raise ApiError(400, "Симулятор работает для производственной линии с журналом выпуска (кейс ЖБИ).")
-    return round_floats(simulate(ent, body.get("params") or {}))
+    return round_floats(simulate(validate_enterprise(ent), body.get("params") or {}))
 
 
 @app.get("/api/benchmarks")
@@ -352,7 +365,8 @@ async def live(request: Request, eid: int | None = Query(None)):
     ent = current_enterprise(request, eid)
     st = detector.live_state(ent["id"])
     st["modes"] = {n["id"]: n.get("mode", "manual") for n in ent["nodes"]}
-    st["slug"] = ent.get("slug")
+    st["slug"] = ("astana-beton-prom" if ent.get("slug") == "astanabetonprom"
+                  and storage.get_user(current_user(request))["email"] == DEMO_EMAIL else ent.get("slug"))
     return st
 
 
