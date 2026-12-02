@@ -52,6 +52,13 @@ def _payload(analysis: dict) -> dict:
                  for key, v in k.items() if key in ("oee", "oee_last_week", "oee_target", "defect_rate",
                                                      "kwh_per_unit", "kwh_per_unit_benchmark")},
         "bottleneck": analysis.get("bottleneck"),
+        "benchmarks": [{
+            "label": b["label"], "ours": fmt_num(b["ours"], 2), "benchmark": fmt_num(b["benchmark"], 2),
+            "unit": b["unit"], "status": b["status"], "comment": b["comment"],
+        } for b in analysis.get("benchmark_table") or []],
+        "insights": [{"id": i["id"], "title": i["title"], "text": i["text"], "engine_action": i.get("action")}
+                     for i in analysis.get("insights") or []],
+        "anomalies": [{"title": x["title"], "text": x["text"]} for x in analysis.get("anomalies") or []],
     }
 
 
@@ -90,11 +97,17 @@ def template_advice(analysis: dict) -> dict:
             text = f"{f.get('details') or ''} {('Эффект: ' + money + '. ') if money else ''}{f['action']}".strip()
         recs.append({"finding_id": f["id"], "title": f["title"], "text": text, "effect_kzt": loss,
                      "in_total": f.get("in_total"), "severity": f["severity"]})
+    for i in analysis.get("insights") or []:
+        recs.append({"finding_id": i["id"], "title": i["title"], "text": f"{i['text']} {i.get('action') or ''}".strip(),
+                     "effect_kzt": None, "in_total": False, "severity": i.get("severity", "info")})
     total = analysis.get("total_loss") or 0
     summary = (f"Двойник нашёл {sum(1 for f in analysis.get('findings', []) if f.get('in_total'))} узких места "
                f"на {fmt_num(total)} ₸ в месяц." if total else "Существенных измеримых потерь не найдено.")
     if any(f["id"] == "wear" for f in analysis.get("findings", [])):
         summary += " Первое действие — ТО вибропресса, иначе риск аварии."
+    bn = next((i for i in analysis.get("insights") or [] if i["id"] == "bottleneck"), None)
+    if bn:
+        summary += f" {bn['title']}."
     return {"source": "template", "summary": summary, "recommendations": recs}
 
 
@@ -118,7 +131,9 @@ def advise(analysis: dict) -> dict:
             output_format=Advice,
             messages=[{"role": "user", "content":
                        "Результаты расчёта:\n" + json.dumps(payload, ensure_ascii=False, indent=1) +
-                       "\n\nДай по одной рекомендации на каждую находку (finding_id из списка), в порядке приоритета."}],
+                       "\n\nДай по одной рекомендации на каждую находку из findings и на каждый пункт insights "
+                       "(finding_id — id из списка), в порядке приоритета. Сравни показатели с отраслевыми "
+                       "ориентирами из benchmarks и объясни найденные аномалии."}],
         )
         if resp.stop_reason == "refusal" or resp.parsed_output is None:
             raise RuntimeError("пустой ответ")

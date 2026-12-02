@@ -142,6 +142,7 @@ def _wrap(ent, industry, nodes, findings, days, kpis) -> dict:
         "nodes": nodes, "bottleneck": min(nodes, key=lambda n: n["load_pct"] or 999)["id"] if any(n.get("load_pct") for n in nodes) else None,
         "findings": findings, "total_loss": total, "plan": plan, "reference_check": [],
         "unit_economics": None, "wear": None, "benchmarks": benchmarks().get(industry, {}), "aux_mode": True,
+        "benchmark_table": [], "insights": [], "anomalies": [], "plan_effect": None,
     }
 
 

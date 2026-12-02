@@ -168,3 +168,48 @@ def test_manual_scrap_deducted_once():
     ent["economics"].update(nominal_output_per_day=1000, defect_norm=0.02, price_per_unit=100)
     result = analyze(ent)["unit_economics"]
     assert (result["fact"], result["good"], result["revenue"]) == (22000, 21560, 2156000)
+
+
+def test_anomaly_detector_finds_defect_shift_in_wear_zone(result):
+    shift = next(x for x in result["anomalies"] if x["id"] == "defect_shift")
+    assert shift["since"] == "2026-10-26, Смена 1"
+    assert shift["before"] == pytest.approx(0.02) and shift["after"] == pytest.approx(0.07)
+    assert shift["shifts_after"] == 10 and shift["in_wear_zone"] is True
+    assert shift["motohours_at_start"] == 413
+    # Других аномалий в эталонном журнале нет: энергия и прогрев стабильны.
+    assert [x["id"] for x in result["anomalies"]] == ["defect_shift"]
+
+
+def test_anomaly_detector_quiet_on_stable_journal(ent):
+    calm = copy.deepcopy(ent)
+    calm["journal"] = [r for r in calm["journal"] if r["date"] < "2026-10-26"]
+    assert analyze(calm)["anomalies"] == []
+
+
+def test_anomaly_detector_flags_single_energy_spike(ent):
+    spiky = copy.deepcopy(ent)
+    spiky["journal"][5]["kwh_steam"] = 900
+    ids = [x["id"] for x in analyze(spiky)["anomalies"]]
+    assert any(i.startswith("kwh_steam_") for i in ids)
+
+
+def test_benchmarks_and_bottleneck_insight(result):
+    table = {b["id"]: b for b in result["benchmark_table"]}
+    assert table["defect"]["status"] == "critical"
+    assert table["energy"]["status"] == "warning" and table["energy"]["benchmark"] == 1.2
+    assert table["oee"]["status"] == "warning"
+    assert table["maintenance"]["status"] == "critical"
+    bn = next(i for i in result["insights"] if i["id"] == "bottleneck")
+    assert "узел №2" in bn["title"] and bn["node_id"] == "node_2_vibropress"
+    # Справочные выводы не меняют итог потерь.
+    assert round(result["total_loss"]) == 1_013_791
+
+
+def test_importer_tolerates_empty_schedule_and_excel_serial_dates():
+    from app.importers.excel_csv import to_date
+    assert to_date(46296) == to_date("46296") == "2026-10-01"
+    text = ("Категория;Параметр;Значение;Ед. изм.;Примечание\n"
+            "Режим работы;Количество смен в сутки;;смен;\n"
+            "Тарифы ЭЭ;Дневной тариф (07:00 - 23:00);40,19;₸/кВт·ч;\n")
+    p = import_file("params.csv", text.encode("utf-8"))["parts"]["params"]
+    assert p["schedule"] == {} and p["tariffs"]["day"] == 40.19

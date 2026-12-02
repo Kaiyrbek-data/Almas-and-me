@@ -11,7 +11,7 @@ import csv
 import io
 import operator
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from ..engine.model import DEFAULT_THRESHOLDS, as_fraction
 
@@ -126,7 +126,11 @@ def to_date(v) -> str | None:
         return v.date().isoformat()
     if isinstance(v, date):
         return v.isoformat()
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and 20000 < v < 80000:
+        return (date(1899, 12, 30) + timedelta(days=int(v))).isoformat()  # серийный номер даты Excel
     s = str(v).strip()
+    if re.fullmatch(r"\d{5}(\.0+)?", s) and 20000 < float(s) < 80000:
+        return (date(1899, 12, 30) + timedelta(days=int(float(s)))).isoformat()
     for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d.%m.%y", "%d/%m/%Y", "%Y-%m-%d %H:%M:%S"):
         try:
             return datetime.strptime(s, fmt).date().isoformat()
@@ -195,6 +199,8 @@ def parse_params(rows: list[list], hdr: int) -> dict:
         uom = _norm(_cell(row, 3))
         note = str(_cell(row, 4) or "")
         n = _norm(name)
+        if num is None and any(k in n for k in ("количество смен", "продолжительность смены", "рабочих дней")):
+            continue  # пустое значение: оставляем график по умолчанию, пользователь заполнит в профиле
         if "количество смен" in n:
             sched["shifts"] = int(num)
             m = re.search(r"(\d{1,2}):(\d{2})\s*-", note)
@@ -316,8 +322,10 @@ JOURNAL_SPEC = {
     "fact": lambda h: "факт" in h,
     "defect": lambda h: h.startswith("брак") and "доля" not in h,
     "defect_rate": lambda h: "доля брака" in h,
-    "kwh_main": lambda h: "бсу" in h or ("ээ" in h and "пресс" in h),
-    "kwh_steam": lambda h: "пропар" in h,
+    "kwh_main": lambda h: "бсу" in h or ("ээ" in h and "пресс" in h)
+                          or (("ээ" in h or "электроэнерг" in h or "квт·ч" in h or "квт*ч" in h)
+                              and not any(w in h for w in ("пропар", "камер", "тво", "удельн"))),
+    "kwh_steam": lambda h: "пропар" in h or ("камер" in h and ("ээ" in h or "квт" in h)),
     "idle_hours": lambda h: "холост" in h,
     "motohours": lambda h: "моточас" in h,
     "note": lambda h: "замечан" in h or "статус" in h or "комментар" in h,

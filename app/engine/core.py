@@ -12,6 +12,7 @@ from .model import (
     as_fraction, benchmarks, find_node, fmt_kzt, fmt_num, production_hours_per_day,
     safe_div, shift_starts,
 )
+from .insights import benchmark_table, bottleneck_insight, journal_anomalies
 from .tariffs import Tariff, blended_rate, fmt_hour, interval_cost
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "info": 3}
@@ -193,6 +194,46 @@ def energy_month(ent: dict, js: dict, tariff: Tariff) -> dict:
     return {"kwh": kwh_total, "cost": cost_total, "by_node": by_node}
 
 
+# --------------------------------------------------------- прогноз ТО ---
+
+def maintenance_due(js: dict, remaining: float, per_shift: float, shifts: int, days_per_month: int) -> dict:
+    """Календарная дата, когда пресс дойдёт до интервала ТО, если работать по графику после конца журнала.
+
+    Выходные пропускаем, если по графику ≤ 23 рабочих дней в месяц (пятидневка).
+    """
+    from datetime import date, timedelta
+
+    try:
+        cur = date.fromisoformat(str(js["date_to"]))
+    except (TypeError, ValueError):
+        return {}
+    if remaining <= 0 or per_shift <= 0 or shifts <= 0:
+        return {}
+    last_rows = list(js["per_day"].values())[-1]
+    shift = max(shift_index(r.get("shift")) for r in last_rows)
+    five_day = days_per_month <= 23
+    free_days, left = [], remaining
+    while True:
+        shift += 1
+        if shift > shifts:
+            shift, cur = 1, cur + timedelta(days=1)
+            while five_day and cur.weekday() >= 5:
+                free_days.append(cur)
+                cur += timedelta(days=1)
+        left -= per_shift
+        if left <= 1e-9:
+            break
+    shifts_left = remaining / per_shift
+    text = (f"По графику {fmt_num(remaining)} мч закончатся в {shift}-й смене {cur.isoformat()} "
+            f"(через {fmt_num(shifts_left, 1)} смены после конца журнала).")
+    if free_days:
+        window = f"в выходные {free_days[0].strftime('%d.%m')}–{free_days[-1].strftime('%d.%m')} или до {shift}-й смены {cur.strftime('%d.%m')}"
+    else:
+        window = f"не позднее {shift}-й смены {cur.strftime('%d.%m.%Y')}"
+    return {"due_date": cur.isoformat(), "due_shift": shift, "shifts_left": shifts_left,
+            "free_days": [d.isoformat() for d in free_days], "due_text": text, "due_window": window}
+
+
 # ------------------------------------------------------------- анализ ---
 
 def analyze(ent: dict) -> dict:
@@ -333,6 +374,8 @@ def analyze(ent: dict) -> dict:
                 "in_wear_zone": moto >= interval - wear_zone,
                 "load_pct": safe_div(moto, interval) * 100,
             }
+            if has_journal:
+                wear.update(maintenance_due(js, remaining, per_shift, shifts, days))
             if moto >= diag_at or remaining <= per_day * 3:
                 repair = float(econ.get("unplanned_repair_cost") or 0)
                 down_days = float(econ.get("repair_downtime_days") or 2)
@@ -346,8 +389,10 @@ def analyze(ent: dict) -> dict:
                     "formula": f"Разовый ущерб от внепланового ремонта при пропуске ТО (+{fmt_num(down_days)} дн простоя)",
                     "details": (f"Осталось {fmt_num(remaining)} моточасов ≈ {fmt_num(safe_div(remaining, per_day), 1)} "
                                 f"рабочего дня при {fmt_num(per_day)} мч/сут. Диагностика обязательна с "
-                                f"{fmt_num(diag_at)} мч; последние {fmt_num(wear_zone)} мч до ТО — зона роста брака до 7–10%."),
-                    "action": "Остановить пресс на ТО-1 до достижения 500 мч (в ближайшую смену).",
+                                f"{fmt_num(diag_at)} мч; последние {fmt_num(wear_zone)} мч до ТО — зона роста брака до 7–10%."
+                                + (f" {wear['due_text']}" if wear.get("due_text") else "")),
+                    "action": (f"Провести ТО-1 до {fmt_num(interval)} мч: {wear['due_window']}." if wear.get("due_window")
+                               else f"Остановить пресс на ТО-1 до достижения {fmt_num(interval)} мч (в ближайшую смену)."),
                 })
 
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f["severity"], 9), -(f.get("loss_kzt") or 0)))
@@ -422,7 +467,7 @@ def analyze(ent: dict) -> dict:
     nodes_out = []
     for node in ent.get("nodes", []):
         kind = node.get("kind")
-        load, basis = None, None
+        load, basis, rate = None, None, None
         cap = node.get("capacity_per_hour")
         if kind == "steam_chamber":
             lay = steam_layout(node, ent)
@@ -431,6 +476,7 @@ def analyze(ent: dict) -> dict:
         elif cap and kind not in ("raw", "warehouse"):
             load = safe_div(actual_rate, float(cap)) * 100
             basis = f"{fmt_num(actual_rate, 1)} из {fmt_num(float(cap), 1)} {unit}/ч"
+            rate = actual_rate
         node_findings = [f for f in findings if f.get("node_id") == node.get("id")]
         status = "ok"
         if any(f["severity"] == "critical" for f in node_findings):
@@ -445,6 +491,8 @@ def analyze(ent: dict) -> dict:
             "power_kw": node.get("power_kw"),
             "load_pct": load,
             "load_basis": basis,
+            "rate": rate,
+            "capacity": float(cap) if cap else None,
             "status": status,
             "findings": [f["id"] for f in node_findings],
         })
@@ -479,6 +527,63 @@ def analyze(ent: dict) -> dict:
         "total_loss": total_loss,
     }
 
+    # Аномалии журнала, ориентиры, узкое место (информация, в итог потерь не входит) ------
+    journal_rows = [r for rows in js["per_day"].values() for r in rows] if has_journal else []
+    anomalies = journal_anomalies(journal_rows, press, norm)
+    shift_cp = next((x for x in anomalies if x["id"] == "defect_shift"), None)
+    defect_f = next((f for f in findings if f["id"] == "defect"), None)
+    if shift_cp and defect_f:
+        defect_f["details"] += (f" Детектор аномалий независимо нашёл сдвиг уровня брака с {shift_cp['since']}"
+                                + (" — в зоне износа пресса." if shift_cp["in_wear_zone"] else "."))
+    idle_kwh = None
+    if steam:
+        steam_kw = float(steam.get("power_kw") or 0)
+        idle_kwh = (js["idle_hours"] * steam_kw if has_journal and js.get("idle_hours") is not None
+                    else float(steam.get("idle_hours_per_day") or 0) * days * steam_kw)
+    bench_rows = benchmark_table(kpis, bench, wear, econ, idle_kwh)
+    insights = [i for i in [bottleneck_insight(nodes_out, bottleneck, unit, prod_hours_month)] if i]
+    for b in bench_rows:
+        if b["status"] == "ok" or b["id"] not in ("energy", "oee"):
+            continue  # брак и ТО уже разобраны в находках выше
+        if b["id"] == "energy":
+            insights.append({
+                "id": "energy", "severity": "medium", "node_id": None,
+                "title": f"Энергоёмкость {fmt_num(b['ours'], 2)} кВт·ч/{unit} выше ориентира {fmt_num(b['benchmark'], 2)}",
+                "text": f"Факт {fmt_num(b['ours'], 2)} против ориентира {fmt_num(b['benchmark'], 2)} кВт·ч/{unit}: {b['comment']}.",
+                "action": "Убрать холостой прогрев камеры и контролировать кВт·ч на единицу по сменам.",
+            })
+        else:
+            insights.append({
+                "id": "oee", "severity": "medium", "node_id": press.get("id") if press else None,
+                "title": f"OEE ниже цели {fmt_num(b['benchmark'], 0)}%: {b['comment']}",
+                "text": "Доступность и темп в норме, OEE тянет вниз качество: брак вырос, пока пресс изнашивается.",
+                "action": "После ТО пресса вернуть брак к норме — OEE вернётся к уровню начала месяца.",
+            })
+
+    # Эффект плана двойника: показатели «сейчас → после плана» (только строгие формулы) ----------
+    plan_effect = None
+    if has_journal and total_loss > 0:
+        loss_of = {f["id"]: f["loss_kzt"] for f in findings}
+        energy_saving = loss_of.get("idle", 0.0) + loss_of.get("night_shift", 0.0)
+        good_after = fact * (1 - norm)
+        rows = [{"label": "Брак, последние 5 дней", "before": (defect_last5 or defect_rate) * 100, "after": norm * 100,
+                 "unit": "%", "lower_is_better": True}]
+        if fact and idle_kwh is not None:
+            rows.append({"label": f"Энергоёмкость, кВт·ч/{unit}", "before": kwh_per_unit,
+                         "after": safe_div(energy["kwh"] - idle_kwh, fact), "unit": "кВт·ч", "lower_is_better": True})
+        rows.append({"label": "Электроэнергия в месяц", "before": energy["cost"], "after": energy["cost"] - energy_saving,
+                     "unit": "₸", "lower_is_better": True})
+        if oee_last is not None and press and press.get("capacity_per_hour"):
+            lr = [r for rows_ in list(js["per_day"].values())[-5:] for r in rows_]
+            perf_last = safe_div(sum(float(r["fact"]) for r in lr), float(press["capacity_per_hour"]) * shift_hours * len(lr))
+            rows.append({"label": "OEE, последняя неделя", "before": oee_last * 100, "after": perf_last * (1 - norm) * 100,
+                         "unit": "%", "lower_is_better": False})
+        rows.append({"label": f"Себестоимость 1 {unit} годной", "before": safe_div(total_cost, good),
+                     "after": safe_div(total_cost - energy_saving, good_after), "unit": "₸", "lower_is_better": True})
+        one_off = next((f["loss_kzt"] for f in findings if f["id"] == "wear"), None)
+        plan_effect = {"monthly_kzt": total_loss, "annual_kzt": total_loss * 12, "one_off_kzt": one_off, "rows": rows,
+                       "note": "Экономия считается теми же формулами, что и потери; разовый ущерб от аварии — отдельно."}
+
     plan = [{
         "priority": i + 1,
         "finding_id": f["id"],
@@ -504,6 +609,10 @@ def analyze(ent: dict) -> dict:
         "plan": plan,
         "reference_check": reference_check(ent.get("reference"), findings, total_loss),
         "benchmarks": bench,
+        "benchmark_table": bench_rows,
+        "insights": insights,
+        "anomalies": anomalies,
+        "plan_effect": plan_effect,
         "tariff": {"day": tariff.day, "night": tariff.night, "day_start": tariff.day_start, "day_end": tariff.day_end},
     }
 
