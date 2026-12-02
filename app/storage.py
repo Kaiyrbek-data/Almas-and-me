@@ -26,7 +26,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL,
             name TEXT, pw_hash TEXT NOT NULL, salt TEXT NOT NULL, created REAL);
         CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created REAL);
-        CREATE TABLE IF NOT EXISTS enterprises (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+        CREATE TABLE IF NOT EXISTS enterprises (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             slug TEXT, data TEXT NOT NULL, updated REAL);
         CREATE TABLE IF NOT EXISTS telemetry (id INTEGER PRIMARY KEY, enterprise_id INTEGER, node_id TEXT,
             ts TEXT, received REAL, metrics TEXT, alarms TEXT);
@@ -108,17 +108,23 @@ def get_enterprise(eid: int, uid: int | None = None) -> dict | None:
     return d
 
 
+def _unique_slug(c: sqlite3.Connection, slug: str | None, eid: int) -> str:
+    """Slug — адрес предприятия для webhook. Он должен быть уникальным во всей базе."""
+    base = slug or "enterprise"
+    taken = c.execute("SELECT 1 FROM enterprises WHERE slug=? AND id<>?", (base, eid)).fetchone()
+    return f"{base}-{eid}" if taken else base
+
+
 def save_enterprise(uid: int, data: dict, eid: int | None = None) -> int:
     data = {k: v for k, v in data.items() if k != "id"}
-    blob = json.dumps(data, ensure_ascii=False)
     with _lock, _conn() as c:
-        if eid:
-            c.execute("UPDATE enterprises SET data=?, slug=?, updated=? WHERE id=? AND user_id=?",
-                      (blob, data.get("slug"), time.time(), eid, uid))
-            return eid
-        cur = c.execute("INSERT INTO enterprises(user_id,slug,data,updated) VALUES(?,?,?,?)",
-                        (uid, data.get("slug"), blob, time.time()))
-        return cur.lastrowid
+        if not eid:
+            eid = c.execute("INSERT INTO enterprises(user_id,slug,data,updated) VALUES(?,?,?,?)",
+                            (uid, None, "{}", time.time())).lastrowid
+        data["slug"] = _unique_slug(c, data.get("slug"), eid)
+        c.execute("UPDATE enterprises SET data=?, slug=?, updated=? WHERE id=? AND user_id=?",
+                  (json.dumps(data, ensure_ascii=False), data["slug"], time.time(), eid, uid))
+        return eid
 
 
 def delete_enterprise(eid: int, uid: int):
@@ -133,7 +139,9 @@ def enterprise_by_slug(slug: str, owner_email: str | None = None) -> dict | None
         query += " AND u.email=?"
         args += (owner_email,)
     with _conn() as c:
-        rows = c.execute(query + " LIMIT 2", args).fetchall()
+        rows = c.execute(query + " ORDER BY e.id LIMIT 2", args).fetchall()
+    if owner_email and rows:
+        return get_enterprise(rows[0]["id"])  # демо-кабинет: первое предприятие с этим адресом
     return get_enterprise(rows[0]["id"]) if len(rows) == 1 else None
 
 

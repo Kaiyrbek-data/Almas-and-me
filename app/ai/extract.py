@@ -1,7 +1,8 @@
-"""Извлечение параметров станка из PDF/скана техпаспорта.
+"""Извлечение параметров из PDF/скана: техпаспорт станка или счёт за электроэнергию.
 
-С ключом: Claude читает PDF напрямую (в т.ч. сканы — OCR делает модель) и возвращает JSON по схеме.
-Без ключа: текстовый слой PDF (pypdf) + регулярные выражения.
+С ключом: Claude читает PDF напрямую (в т.ч. сканы — OCR делает модель), сам определяет тип документа
+и возвращает JSON по схеме.
+Без ключа: текстовый слой PDF (pypdf), тип по ключевым словам и регулярные выражения.
 """
 from __future__ import annotations
 
@@ -9,6 +10,8 @@ import base64
 import io
 import logging
 import re
+
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -36,12 +39,40 @@ class PassportFields(BaseModel):
     notes: list[str] = Field(default_factory=list, description="Пункты регламента ТО и пороги дословно, кратко")
 
 
+class BillFields(BaseModel):
+    supplier: str | None = Field(None, description="Поставщик электроэнергии")
+    account: str | None = Field(None, description="Лицевой счёт / договор")
+    period: str | None = Field(None, description="Расчётный период, например 'октябрь 2026'")
+    tariff_day: float | None = Field(None, description="Тариф дневной зоны, ₸/кВт·ч без НДС")
+    tariff_night: float | None = Field(None, description="Тариф ночной зоны, ₸/кВт·ч без НДС")
+    day_zone_start: float | None = Field(None, description="Начало дневной зоны, час (7 для 07:00)")
+    day_zone_end: float | None = Field(None, description="Конец дневной зоны, час (23 для 23:00)")
+    kwh_day: float | None = Field(None, description="Потребление в дневной зоне, кВт·ч")
+    kwh_night: float | None = Field(None, description="Потребление в ночной зоне, кВт·ч")
+    kwh_total: float | None = Field(None, description="Всего потреблено за период, кВт·ч")
+    amount_kzt: float | None = Field(None, description="Итого к оплате за электроэнергию, ₸ без НДС")
+
+
+class DocumentFields(BaseModel):
+    doc_type: Literal["equipment_passport", "utility_bill", "other"] = Field(
+        description="equipment_passport — техпаспорт станка; utility_bill — счёт за электроэнергию; other — другое")
+    passport: PassportFields | None = Field(None, description="Заполняется для техпаспорта")
+    bill: BillFields | None = Field(None, description="Заполняется для счёта за электроэнергию")
+
+
 PROMPT = (
-    "Это технический паспорт промышленного оборудования. Извлеки параметры для цифрового двойника цеха. "
-    "Числа переводи в float без единиц измерения (например, '30 кВт (380 В)' → 30). "
+    "Это документ малого завода: технический паспорт промышленного оборудования или счёт за электроэнергию. "
+    "Определи тип документа и извлеки параметры для цифрового двойника цеха в соответствующий блок. "
+    "Числа переводи в float без единиц измерения (например, '30 кВт (380 В)' → 30, '1 682 353,40 ₸' → 1682353.4). "
     "Если параметра в документе нет — оставь null, ничего не придумывай. "
-    "В notes перечисли пункты регламента ТО и критические пороги короткими фразами."
+    "Для паспорта в notes перечисли пункты регламента ТО и критические пороги короткими фразами."
 )
+
+BILL_WORDS = re.compile(r"к\s*оплате|лицев\w*\s*сч[её]т|сч[её]т\w*\s*(?:на\s*оплату\s*)?за\s*электроэнерг", re.I)
+
+
+def looks_like_bill(text: str) -> bool:
+    return bool(BILL_WORDS.search(text)) and "паспорт" not in text.lower()
 
 
 def pdf_text(content: bytes) -> str:
@@ -101,14 +132,49 @@ def regex_extract(text: str) -> PassportFields:
     return f
 
 
-def claude_extract(content: bytes) -> PassportFields:
+def _money(s: str | None) -> float | None:
+    return _num(re.sub(r"[\s\u00a0\u202f]", "", s)) if s else None
+
+
+def regex_bill(text: str) -> BillFields:
+    t = re.sub(r"[ \t\u00a0\u202f]+", " ", text)
+    b = BillFields()
+    m = re.search(r"Поставщик:?\s*([^\n]+)", t)
+    b.supplier = m.group(1).strip() if m else None
+    m = re.search(r"Лицев\w*\s*сч[её]т:?\s*№?\s*([\w\-/]+)", t, re.I)
+    b.account = m.group(1) if m else None
+    m = re.search(r"(?:Расч[её]тный\s*)?период:?\s*([^\n]+)", t, re.I)
+    b.period = m.group(1).strip() if m else None
+    num = r"(\d[\d ]*(?:[.,]\d+)?)"
+    for zone, attr in (("Дневн", "day"), ("Ночн", "night")):
+        m = re.search(zone + r"\w*\s*зон\w*\s*\((\d{1,2}):\d{2}\s*[–—-]\s*(\d{1,2}):\d{2}\)\s*:?\s*" + num +
+                      r"\s*кВт·?ч\s*[×x*]\s*" + num + r"\s*(?:₸|тг|тенге)", t, re.I)
+        if m:
+            setattr(b, f"kwh_{attr}", _money(m.group(3)))
+            setattr(b, f"tariff_{attr}", _money(m.group(4)))
+            if attr == "day":
+                b.day_zone_start, b.day_zone_end = float(m.group(1)), float(m.group(2))
+        else:
+            m = re.search(zone + r"\w*[^\n\d]{0,40}?тариф\w*[^\n\d]{0,20}?" + num + r"\s*(?:₸|тг|тенге)", t, re.I) or \
+                re.search(r"тариф\w*\s*" + zone + r"\w*[^\n\d]{0,30}?" + num + r"\s*(?:₸|тг|тенге)", t, re.I)
+            if m:
+                setattr(b, f"tariff_{attr}", _money(m.group(1)))
+    m = re.search(r"(?:Итого|Всего)\s*потреблен\w*:?\s*" + num + r"\s*кВт", t, re.I)
+    b.kwh_total = _money(m.group(1)) if m else (
+        (b.kwh_day or 0) + (b.kwh_night or 0) if b.kwh_day is not None or b.kwh_night is not None else None)
+    m = re.search(r"(?:Итого|Всего)\s*к\s*оплате[^\d\n]{0,30}" + num + r"\s*(?:₸|тг|тенге)", t, re.I)
+    b.amount_kzt = _money(m.group(1)) if m else None
+    return b
+
+
+def claude_extract(content: bytes) -> DocumentFields:
     c = claude.client()
     resp = c.beta.messages.parse(
         model=claude.MODEL,
         max_tokens=16000,
         betas=[claude.FALLBACK_BETA],
         fallbacks="default",
-        output_format=PassportFields,
+        output_format=DocumentFields,
         messages=[{"role": "user", "content": [
             {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
                                             "data": base64.standard_b64encode(content).decode()}},
@@ -121,6 +187,7 @@ def claude_extract(content: bytes) -> PassportFields:
 
 
 def extract_passport(content: bytes, filename: str = "") -> dict:
+    """Техпаспорт или счёт за электроэнергию → поля. Тип документа определяется автоматически."""
     if not content:
         raise ValueError("Файл пустой.")
     if not content.startswith(b"%PDF"):
@@ -129,21 +196,36 @@ def extract_passport(content: bytes, filename: str = "") -> dict:
     warning = None
     if claude.available():
         try:
-            fields = claude_extract(content)
-            return _result(fields, "claude", text, None)
+            doc = claude_extract(content)
+            return _result(doc, "claude", text, None)
         except Exception as exc:  # noqa: BLE001
             warning = f"Claude недоступен ({claude.describe_error(exc)}), использован офлайн-разбор."
     if not text.strip():
         raise ValueError("В PDF нет текстового слоя (скан). Для OCR сканов задайте ANTHROPIC_API_KEY — "
                          "Claude распознаёт изображение страницы.")
-    return _result(regex_extract(text), "regex", text, warning)
+    if looks_like_bill(text):
+        doc = DocumentFields(doc_type="utility_bill", bill=regex_bill(text))
+    else:
+        doc = DocumentFields(doc_type="equipment_passport", passport=regex_extract(text))
+    return _result(doc, "regex", text, warning)
 
 
-def _result(fields: PassportFields, source: str, text: str, warning: str | None) -> dict:
-    data = fields.model_dump()
-    found = sum(1 for k, v in data.items() if v not in (None, [], ""))
-    return {"source": source, "fields": data, "found": found, "warning": warning,
-            "text_preview": text[:600]}
+def _result(doc: DocumentFields, source: str, text: str, warning: str | None) -> dict:
+    fields = (doc.passport or PassportFields()).model_dump()
+    bill = doc.bill.model_dump() if doc.bill else None
+    data = bill if doc.doc_type == "utility_bill" and bill else fields
+    found = sum(1 for v in data.values() if v not in (None, [], ""))
+    return {"source": source, "doc_type": doc.doc_type, "fields": fields, "bill": bill, "found": found,
+            "warning": warning, "text_preview": text[:600]}
+
+
+def bill_to_tariffs(b: dict | None) -> dict:
+    """Поля счёта → изменения тарифов предприятия."""
+    if not b:
+        return {}
+    out = {"day": b.get("tariff_day"), "night": b.get("tariff_night"),
+           "day_start": b.get("day_zone_start"), "day_end": b.get("day_zone_end")}
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def fields_to_node_patch(f: dict) -> dict:
@@ -169,3 +251,22 @@ def fields_to_node_patch(f: dict) -> dict:
         patch["thresholds"] = th
     patch["passport"] = {k: f.get(k) for k in ("model", "manufacturer", "recommended_mode", "notes", "energy_kwh_per_unit")}
     return patch
+
+
+def reconcile_bill(bill: dict | None, analysis: dict) -> list[dict]:
+    """Сверка счёта с двойником: кВт·ч и сумма за месяц, тарифы. Допуск ±5%."""
+    if not bill or not analysis:
+        return []
+    k, t = analysis.get("kpis") or {}, analysis.get("tariff") or {}
+    pairs = [("Потреблено за месяц, кВт·ч", bill.get("kwh_total"), k.get("kwh_total")),
+             ("Сумма за электроэнергию, ₸", bill.get("amount_kzt"), k.get("energy_cost")),
+             ("Дневной тариф, ₸/кВт·ч", bill.get("tariff_day"), t.get("day")),
+             ("Ночной тариф, ₸/кВт·ч", bill.get("tariff_night"), t.get("night"))]
+    out = []
+    for label, b, ours in pairs:
+        if b is None or ours is None:
+            continue
+        dev = (float(ours) - float(b)) / float(b) * 100 if b else None
+        out.append({"label": label, "bill": b, "twin": ours, "deviation_pct": dev,
+                    "ok": dev is not None and abs(dev) <= 5.0})
+    return out

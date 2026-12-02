@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import math
+import re
 from pathlib import Path
 
 from fastapi import FastAPI, File, Query, Request, Response, UploadFile
@@ -10,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import storage
 from .ai import advisor, claude, extract
+from .demo import DEMO_EMAIL, DEMO_SLUG, EMULATOR_ID, create_from_datapack, ensure_demo
 from .engine.core import round_floats
 from .engine.industries import analyze_any
 from .engine.model import benchmarks
@@ -20,11 +23,8 @@ from .live import detector
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "static"
-DATAPACK = ROOT / "data" / "QazTwin_Lite_DataPack.xlsx"
 MAX_UPLOAD = 15 * 1024 * 1024
 COOKIE = "qt_session"
-DEMO_EMAIL = "demo@qaztwin.kz"
-DEMO_PASSWORD = "demo12345"
 
 app = FastAPI(title="QazTwin Lite", version="1.0")
 storage.init_db()
@@ -99,11 +99,7 @@ async def login(body: dict):
 @app.post("/api/demo-login")
 async def demo_login():
     """Вход в демо-кабинет с уже загруженным эталонным кейсом «АстанаБетонПром»."""
-    u = storage.user_by_email(DEMO_EMAIL)
-    uid = u["id"] if u else storage.create_user(DEMO_EMAIL, DEMO_PASSWORD, "Демо-технолог")
-    if not storage.list_enterprises(uid):
-        _create_from_datapack(uid)
-    return _login_response(uid)
+    return _login_response(ensure_demo())
 
 
 @app.post("/api/logout")
@@ -126,17 +122,11 @@ async def me(request: Request):
 
 # ---------------------------------------------------------- предприятия ---
 
-def _create_from_datapack(uid: int) -> int:
-    res = import_file(DATAPACK.name, DATAPACK.read_bytes())
-    ent = merge_import(blank_enterprise("concrete_jbi"), res, DATAPACK.name)
-    return storage.save_enterprise(uid, ent)
-
-
 @app.post("/api/enterprises")
 async def create_enterprise(request: Request, body: dict):
     uid = current_user(request)
     if body.get("from_datapack"):
-        eid = _create_from_datapack(uid)
+        eid = create_from_datapack(uid)
     else:
         industry = body.get("industry") or "concrete_jbi"
         if industry not in TEMPLATES:
@@ -146,7 +136,10 @@ async def create_enterprise(request: Request, body: dict):
         # Шаблоны листов 3–4 дата-пака: сразу подставляем журнал выбранной отрасли.
         src = body.get("copy_aux_from")
         if src:
-            other = storage.get_enterprise(int(src), uid)
+            try:
+                other = storage.get_enterprise(int(src), uid)
+            except (TypeError, ValueError):
+                raise ApiError(400, "copy_aux_from — номер предприятия.") from None
             key = {"metal_fabrication": "metal", "flour_mill": "mill"}.get(industry)
             if other and key and (other.get("aux") or {}).get(key):
                 ent["aux"] = {key: other["aux"][key]}
@@ -161,6 +154,8 @@ async def create_enterprise(request: Request, body: dict):
 @app.delete("/api/enterprises/{eid}")
 async def remove_enterprise(request: Request, eid: int):
     uid = current_user(request)
+    if storage.get_enterprise(eid, uid):
+        detector.forget_enterprise(eid)
     storage.delete_enterprise(eid, uid)
     return {"enterprises": storage.list_enterprises(uid)}
 
@@ -199,11 +194,38 @@ def _coerce(v, lo, hi, label, errors):
     return x
 
 
+def _bad(message: str):
+    raise ApiError(422, message)
+
+
 def validate_enterprise(data: dict) -> dict:
     errors = []
-    name = str(data.get("name") or "").strip()
+    if not isinstance(data.get("name"), str):
+        data["name"] = str(data.get("name") or "")
+    name = data["name"].strip()
     if not name:
         errors.append("Укажите название предприятия.")
+    elif len(name) > 120:
+        errors.append("Название предприятия — не длиннее 120 символов.")
+    if data.get("industry") not in TEMPLATES:
+        errors.append("Неизвестная отрасль.")
+    unit = str(data.get("product_unit") or "ед.").strip()
+    if len(unit) > 12 or re.search(r"[<>&\"'`]", unit):
+        errors.append("Единица продукции — коротко и без спецсимволов, например «м²» или «т».")
+    data["product_unit"] = unit
+    for sec in NUM_FIELDS:
+        if data.get(sec) is not None and not isinstance(data.get(sec), dict):
+            _bad(f"Раздел «{SECTION_RU[sec]}» должен быть объектом.")
+    nodes = data.get("nodes")
+    if nodes is not None and (not isinstance(nodes, list) or not all(isinstance(n, dict) for n in nodes)):
+        _bad("Цепочка (nodes) должна быть списком узлов-объектов.")
+    for n in nodes or []:
+        if n.get("thresholds") is not None and not isinstance(n["thresholds"], dict):
+            _bad("Пороги узла (thresholds) должны быть объектом.")
+        if n.get("cycle_starts") is not None and not isinstance(n["cycle_starts"], list):
+            _bad("Начала циклов (cycle_starts) должны быть списком часов.")
+        if not isinstance(n.get("name"), str):
+            n["name"] = str(n.get("name") or "")
     for sec, fields in NUM_FIELDS.items():
         part = data.get(sec) or {}
         for f, (lo, hi) in fields.items():
@@ -229,14 +251,21 @@ def validate_enterprise(data: dict) -> dict:
     nodes = data.get("nodes") or []
     if not 1 <= len(nodes) <= 15:
         errors.append("В цепочке должно быть от 1 до 15 узлов.")
-    ids = set()
+    ids = {str(n["id"]) for n in nodes if n.get("id")}
+    seen = set()
     for i, n in enumerate(nodes, 1):
         if not str(n.get("name") or "").strip():
             errors.append(f"Узел {i}: укажите название.")
-        n["id"] = n.get("id") or f"node_{i}_{slugify(n.get('name', 'unit'))}"
-        if n["id"] in ids:
-            errors.append(f"Узел {i}: идентификатор {n['id']} повторяется.")
-        ids.add(n["id"])
+        if not n.get("id") or str(n["id"]) in seen:  # новый узел или копия: даём свободный id
+            base, k = f"node_{i}_{slugify(n.get('name') or 'unit')}", 2
+            new_id = base
+            while new_id in ids or new_id in seen:
+                new_id, k = f"{base}_{k}", k + 1
+            n["id"] = new_id
+        n["id"] = str(n["id"])
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,80}", n["id"]):
+            errors.append(f"Узел {i}: идентификатор — латиница, цифры, _ и -.")
+        seen.add(n["id"])
         for f, (lo, hi) in NODE_NUM.items():
             if f in n:
                 n[f] = _coerce(n[f], lo, hi, f"Узел «{n.get('name')}» → {f}", errors)
@@ -244,7 +273,8 @@ def validate_enterprise(data: dict) -> dict:
         for f in list(th):
             th[f] = _coerce(th[f], -1e6, 1e6, f"Узел «{n.get('name')}» → порог {f}", errors)
         if n.get("cycle_starts"):
-            n["cycle_starts"] = [float(x) for x in n["cycle_starts"] if x is not None]
+            starts = [_coerce(x, 0, 48, f"Узел «{n.get('name')}» → начало цикла", errors) for x in n["cycle_starts"]]
+            n["cycle_starts"] = [x for x in starts if x is not None]
     if errors:
         raise ApiError(422, " ".join(errors))
     if data["schedule"].get("shifts") is not None:
@@ -263,6 +293,9 @@ async def put_ent(request: Request, body: dict, eid: int | None = Query(None)):
         if k in body:
             merged[k] = ({**ent[k], **body[k]} if k in NUM_FIELDS and isinstance(body[k], dict) else body[k])
     merged = validate_enterprise(merged)
+    modes = {n["id"]: n.get("mode", "manual") for n in ent.get("nodes", [])}
+    for n in merged["nodes"]:  # режим Live переключают датчики, а не форма профиля
+        n["mode"] = modes.get(n["id"], "manual")
     merged["slug"] = merged.get("slug") or slugify(merged["name"])
     storage.save_enterprise(uid, merged, ent["id"])
     return {"enterprise": storage.get_enterprise(ent["id"], uid)}
@@ -287,19 +320,32 @@ async def import_data(request: Request, file: UploadFile = File(...), eid: int |
     except ImportErrorRu as exc:
         raise ApiError(400, str(exc)) from exc
     merged = merge_import(ent, res, file.filename or "file")
+    try:
+        validate_enterprise(copy.deepcopy(merged))
+    except ApiError as exc:
+        raise ApiError(422, f"Файл прочитан, но данные не сохранены: {exc.message}") from exc
     storage.save_enterprise(uid, merged, ent["id"])
     return {"sheets": res["sheets"], "enterprise": storage.get_enterprise(ent["id"], uid)}
 
 
 @app.post("/api/passport")
-async def passport(request: Request, file: UploadFile = File(...)):
-    current_user(request)
+async def passport(request: Request, file: UploadFile = File(...), eid: int | None = Query(None)):
+    """PDF техпаспорта или счёта за электроэнергию. Тип документа определяется автоматически."""
+    uid = current_user(request)
     content = await _read_upload(file)
     try:
         res = extract.extract_passport(content, file.filename or "")
     except ValueError as exc:
         raise ApiError(400, str(exc)) from exc
     res["node_patch"] = extract.fields_to_node_patch(res["fields"])
+    if res["doc_type"] == "utility_bill":
+        res["tariff_patch"] = extract.bill_to_tariffs(res["bill"])
+        lst = storage.list_enterprises(uid)
+        ent = storage.get_enterprise(eid if eid is not None else (lst[0]["id"] if lst else -1), uid)
+        try:
+            res["reconciliation"] = extract.reconcile_bill(res["bill"], analyze_any(validate_enterprise(copy.deepcopy(ent)))) if ent else []
+        except ApiError:
+            res["reconciliation"] = []
     return res
 
 
@@ -308,6 +354,8 @@ async def passport_apply(request: Request, body: dict, eid: int | None = Query(N
     ent = current_enterprise(request, eid)
     uid = current_user(request)
     node_id, patch = body.get("node_id"), body.get("patch") or {}
+    if not isinstance(patch, dict) or not isinstance(patch.get("thresholds") or {}, dict):
+        raise ApiError(400, "patch — объект с полями узла.")
     node = next((n for n in ent["nodes"] if n["id"] == node_id), None)
     if not node:
         raise ApiError(404, "Выберите узел цепочки, к которому относится паспорт.")
@@ -337,7 +385,16 @@ async def simulate_api(request: Request, body: dict, eid: int | None = Query(Non
     ent = current_enterprise(request, eid)
     if ent.get("industry") != "concrete_jbi" and not ent.get("journal"):
         raise ApiError(400, "Симулятор работает для производственной линии с журналом выпуска (кейс ЖБИ).")
-    return round_floats(simulate(validate_enterprise(ent), body.get("params") or {}))
+    params = body.get("params") or {}
+    if not isinstance(params, dict):
+        raise ApiError(400, "params — объект вида {\"raw_cost\": 2000}.")
+    for k, val in params.items():
+        try:
+            if val is not None and not math.isfinite(float(val)):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ApiError(400, f"Параметр {k}: «{val}» — не число.") from None
+    return round_floats(simulate(validate_enterprise(ent), params))
 
 
 @app.get("/api/benchmarks")
@@ -365,7 +422,7 @@ async def live(request: Request, eid: int | None = Query(None)):
     ent = current_enterprise(request, eid)
     st = detector.live_state(ent["id"])
     st["modes"] = {n["id"]: n.get("mode", "manual") for n in ent["nodes"]}
-    st["slug"] = ("astana-beton-prom" if ent.get("slug") == "astanabetonprom"
+    st["slug"] = (EMULATOR_ID if ent.get("slug") == DEMO_SLUG
                   and storage.get_user(current_user(request))["email"] == DEMO_EMAIL else ent.get("slug"))
     return st
 
@@ -382,7 +439,12 @@ async def live_simulate(request: Request, body: dict, eid: int | None = Query(No
         node_id = body.get("node_id") or "node_2_vibropress"
         if not any(n["id"] == node_id for n in ent["nodes"]):
             raise ApiError(400, f"Узла {node_id} нет в цепочке.")
-        detector.start_emulator(ent["id"], node_id, float(body.get("interval") or 2.0), int(body.get("anomaly_after") or 3))
+        source = "camera" if body.get("source") == "camera" else "iot_sensor"
+        try:
+            interval, after = float(body.get("interval") or 2.0), int(body.get("anomaly_after") or 3)
+        except (TypeError, ValueError):
+            raise ApiError(400, "interval и anomaly_after — числа.") from None
+        detector.start_emulator(ent["id"], node_id, interval, after, source=source)
     return detector.live_state(ent["id"]) | {"ok": True}
 
 
@@ -390,11 +452,15 @@ async def live_simulate(request: Request, body: dict, eid: int | None = Query(No
 async def node_mode(request: Request, body: dict, eid: int | None = Query(None)):
     ent = current_enterprise(request, eid)
     uid = current_user(request)
-    for n in ent["nodes"]:
-        if n["id"] == body.get("node_id"):
-            n["mode"] = "live" if body.get("mode") == "live" else "manual"
+    node = next((n for n in ent["nodes"] if n["id"] == body.get("node_id")), None)
+    if node is None:
+        raise ApiError(404, "Узел не найден в цепочке.")
+    node["mode"] = "live" if body.get("mode") == "live" else "manual"
     storage.save_enterprise(uid, ent, ent["id"])
-    return {"ok": True}
+    detector.push_event(ent["id"], "info", f"Узел «{node.get('name')}» вручную переведён в "
+                        + ("Live Stream: ждёт телеметрию на POST /webhook." if node["mode"] == "live" else "Manual Input."),
+                        node["id"])
+    return {"ok": True, "mode": node["mode"]}
 
 
 @app.get("/api/health")

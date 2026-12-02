@@ -11,6 +11,7 @@ if DB.exists():
 os.environ["QAZTWIN_DB"] = str(DB)
 os.environ["QAZTWIN_AI"] = "off"
 
+import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
@@ -92,6 +93,132 @@ def test_emulator_only_targets_its_demo_plant():
     eid = other.post("/api/enterprises", json={"from_datapack": True}).json()["id"]
     assert client.post("/webhook", json=ALARM).json()["status"] == "critical"
     assert client.get(f"/api/live?eid={demo['id']}").json()["nodes"]
-    for wrong in (None, "unknown-plant", demo["slug"]):
+    for wrong in (None, "unknown-plant", ""):
         assert client.post("/webhook", json={**NORMAL, "enterprise_id": wrong}).status_code == 400
     assert other.get(f"/api/live?eid={eid}").json()["nodes"] == {}
+    # Адреса уникальны: у второго кабинета свой slug, и пакет на него не попадает в демо.
+    other_slug = other.get(f"/api/live?eid={eid}").json()["slug"]
+    assert other_slug != demo["slug"] and other_slug.startswith("astanabetonprom")
+    r = client.post("/webhook", json={**NORMAL, "enterprise_id": other_slug})
+    assert r.status_code == 200 and other.get(f"/api/live?eid={eid}").json()["nodes"]
+
+
+def test_second_datapack_in_demo_keeps_emulator_working():
+    client.post("/api/demo-login")
+    client.post("/api/enterprises", json={"from_datapack": True})
+    assert client.post("/webhook", json=ALARM).status_code == 200
+
+
+def test_malformed_input_gets_4xx_not_500():
+    client.post("/api/demo-login")
+    bad_puts = [{"schedule": "abc"}, {"nodes": "abc"}, {"nodes": [1]}, {"industry": "bogus"},
+                {"product_unit": "<img src=x onerror=alert(1)>"}]
+    for body in bad_puts:
+        assert client.put("/api/enterprise", json=body).status_code == 422, body
+    assert client.post("/api/simulate", json={"params": [1]}).status_code == 400
+    assert client.post("/api/simulate", json={"params": {"raw_cost": "abc"}}).status_code == 400
+    assert client.post("/api/live/simulate", json={"interval": "abc"}).status_code == 400
+    assert client.post("/api/enterprises", json={"industry": "metal_fabrication", "copy_aux_from": "abc"}).status_code == 400
+    assert client.post("/api/passport/apply", json={"node_id": "node_2_vibropress", "patch": [1]}).status_code == 400
+    for metrics in ({"<img src=x>": 1}, {"temperature_c": "nan"}, {f"m{i}": 1 for i in range(40)}):
+        assert client.post("/webhook", json={**NORMAL, "metrics": metrics}).status_code == 400
+    assert client.post("/webhook", content=b'{"enterprise_id":"astana-beton-prom","node_id":"node_2_vibropress",'
+                                            b'"metrics":{"temperature_c":Infinity}}',
+                       headers={"Content-Type": "application/json"}).status_code == 400
+    r = client.post("/webhook", json={**NORMAL, "timestamp": {}})
+    assert r.status_code == 200
+    assert client.get("/api/live").status_code == 200
+
+
+def test_import_with_invalid_values_is_not_saved():
+    client.post("/api/demo-login")
+    before = client.get("/api/enterprise").json()["enterprise"]["tariffs"]
+    csv_text = "Категория;Параметр;Значение;Ед. изм.;Примечание\nТарифы ЭЭ;Дневной тариф (07:00 - 23:00);-40,19;₸;\n"
+    r = client.post("/api/import", files={"file": ("p.csv", csv_text.encode("utf-8"), "text/csv")})
+    assert r.status_code == 422 and "не сохранены" in r.json()["error"]
+    assert client.get("/api/enterprise").json()["enterprise"]["tariffs"] == before
+
+
+def test_new_node_with_repeated_name_gets_free_id():
+    client.post("/api/demo-login")
+    nodes = client.get("/api/enterprise").json()["enterprise"]["nodes"]
+    nodes = nodes + [{"name": "Этап 5", "kind": "generic"}]
+    nodes = client.put("/api/enterprise", json={"nodes": nodes}).json()["enterprise"]["nodes"]
+    nodes = nodes[1:] + [{"name": "Этап 5", "kind": "generic"}]
+    r = client.put("/api/enterprise", json={"nodes": nodes})
+    assert r.status_code == 200
+    ids = [n["id"] for n in r.json()["enterprise"]["nodes"]]
+    assert len(ids) == len(set(ids))
+
+
+def test_emulator_works_before_anyone_opened_demo():
+    from app import storage
+    from app.demo import DEMO_EMAIL
+    with storage._conn() as c:  # «чистая» база: демо-кабинета ещё нет
+        c.execute("DELETE FROM enterprises WHERE user_id IN (SELECT id FROM users WHERE email=?)", (DEMO_EMAIL,))
+        c.execute("DELETE FROM users WHERE email=?", (DEMO_EMAIL,))
+    r = client.post("/webhook", json=ALARM)
+    assert r.status_code == 200 and r.json()["status"] == "critical"
+    client.post("/api/demo-login")
+    assert client.get("/api/live").json()["modes"]["node_2_vibropress"] == "live"
+
+
+def test_camera_stream_detects_pace_drop_and_ppe():
+    client.post("/api/demo-login")
+    cam = {"enterprise_id": "astana-beton-prom", "node_id": "node_2_vibropress", "source_type": "camera",
+           "metrics": {"throughput_per_hour": 86.0, "ppe_violations": 1, "downtime_min": 14.0}}
+    r = client.post("/webhook", json=cam).json()
+    assert r["status"] == "critical"
+    metrics = {a["metric"] for a in r["alarms"]}
+    assert {"throughput_per_hour", "ppe_violations", "downtime_min"} <= metrics
+    assert all(a["message"].startswith("Камера") for a in r["alarms"])
+    st = client.post("/api/live/simulate", json={"action": "start", "source": "camera"}).json()
+    assert st["ok"] and st["emulator_running"]
+    client.post("/api/live/simulate", json={"action": "stop"})
+
+
+def test_utility_bill_pdf_reconciles_with_twin_and_applies_tariffs():
+    client.post("/api/demo-login")
+    pdf = (ROOT / "data" / "samples" / "Sample_Electricity_Bill.pdf").read_bytes()
+    r = client.post("/api/passport", files={"file": ("bill.pdf", pdf, "application/pdf")}).json()
+    assert r["doc_type"] == "utility_bill"
+    assert r["bill"]["tariff_day"] == 40.19 and r["bill"]["tariff_night"] == 14.5 and r["bill"]["kwh_total"] == 44_220
+    rec = {x["label"]: x for x in r["reconciliation"]}
+    assert rec["Потреблено за месяц, кВт·ч"]["ok"] and abs(rec["Потреблено за месяц, кВт·ч"]["deviation_pct"]) < 0.01
+    assert r["tariff_patch"] == {"day": 40.19, "night": 14.5, "day_start": 7.0, "day_end": 23.0}
+    put = client.put("/api/enterprise", json={"tariffs": r["tariff_patch"]})
+    assert put.status_code == 200
+    assert round(client.get("/api/analysis").json()["total_loss"]) == 1_013_791
+    # Паспорта по-прежнему распознаются как паспорта.
+    for name in ("Passport_1_Vibropress_VP120.pdf", "Passport_2_SteamChamber_KP60.pdf"):
+        p = (ROOT / "data" / "samples" / name).read_bytes()
+        assert client.post("/api/passport", files={"file": (name, p, "application/pdf")}).json()["doc_type"] == "equipment_passport"
+
+
+def test_any_node_can_be_switched_to_live_and_back():
+    client.post("/api/demo-login")
+    for mode in ("live", "manual"):
+        assert client.post("/api/node-mode", json={"node_id": "node_4_packaging", "mode": mode}).json()["mode"] == mode
+        assert client.get("/api/live").json()["modes"]["node_4_packaging"] == mode
+    assert client.post("/api/node-mode", json={"node_id": "nope", "mode": "live"}).status_code == 404
+
+
+def test_early_warning_before_threshold():
+    client.post("/api/demo-login")
+    near = {**NORMAL, "metrics": {"temperature_c": 76.0, "vibration_mm_s": 4.2, "throughput_per_hour": 118.0}}
+    r = client.post("/webhook", json=near).json()
+    assert r["status"] == "warning"
+    assert {a["metric"] for a in r["alarms"]} == {"temperature_c", "vibration_mm_s"}
+    calm = client.post("/webhook", json=NORMAL).json()
+    assert not any(a["metric"] in ("temperature_c", "vibration_mm_s", "throughput_per_hour") for a in calm["alarms"])
+
+
+def test_plan_effect_and_maintenance_date():
+    client.post("/api/demo-login")
+    a = client.get("/api/analysis").json()
+    eff = a["plan_effect"]
+    assert round(eff["monthly_kzt"]) == 1_013_791 and round(eff["annual_kzt"]) == 12_165_492
+    rows = {r["label"]: r for r in eff["rows"]}
+    assert rows["Энергоёмкость, кВт·ч/м²"]["after"] == pytest.approx(1.2034, abs=1e-3)
+    assert a["wear"]["due_date"] == "2026-11-02" and a["wear"]["due_shift"] == 2
+    assert a["wear"]["free_days"] == ["2026-10-31", "2026-11-01"]

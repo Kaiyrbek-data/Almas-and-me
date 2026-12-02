@@ -16,7 +16,7 @@ a { color: var(--brand); }
 .hidden { display: none !important; }
 
 /* top bar */
-.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 16px;
+.topbar { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
   padding: 10px 20px; background: #0d3b4c; color: #fff; }
 .logo { font-weight: 700; font-size: 17px; letter-spacing: .2px; }
 .logo span { color: #7fd0e6; font-weight: 600; }
@@ -42,7 +42,13 @@ main { padding: 18px 20px 40px; max-width: 1360px; margin: 0 auto; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
 .grid { display: grid; gap: 16px; }
 .g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-@media (max-width: 1000px) { .g2, .g3 { grid-template-columns: 1fr; } }
+.sim-grid { grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); }
+@media (max-width: 1000px) { .g2, .g3, .sim-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 600px) {
+  main { padding: 12px 10px 32px; }
+  .topbar { padding: 8px 12px; } .topbar select { max-width: 100%; }
+  .panel { padding: 12px; overflow-x: auto; }
+}
 
 /* buttons & forms */
 .btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: #fff; color: var(--ink);
@@ -148,3 +154,19 @@ td.r, th.r { text-align: right; }
 .drop.over { border-color: var(--brand); background: var(--brand-soft); }
 .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #cfe3ea; border-top-color: var(--brand); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* эффект плана двойника */
+.effect-nums { display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 8px; }
+.effect-nums .k-value { font-size: 20px; font-weight: 700; color: var(--ok); }
+.effect-nums .k-label { font-size: 12px; color: var(--muted); }
+code { font-size: 11px; background: #eef2f5; padding: 1px 4px; border-radius: 4px; }
+
+/* отчёт для печати / PDF */
+.print-only { display: none; }
+@media print {
+  .topbar, .tabs, #toast, .no-print, .btn { display: none !important; }
+  .print-only { display: block; margin-bottom: 6px; }
+  body, main { background: #fff; padding: 0; max-width: none; }
+  .panel, .kpi { box-shadow: none; break-inside: avoid; }
+  .chain { overflow: visible; flex-wrap: wrap; }
+}
