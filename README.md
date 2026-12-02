@@ -63,13 +63,12 @@
 
 Команды ниже выполняются из корня репозитория:
 ```bash
-git clone https://github.com/Alem-AI-Hackathon/hack-3a645607-sunny-s.git
-cd hack-3a645607-sunny-s
+git clone https://github.com/Kaiyrbek-data/Almas-and-me.git
+cd Almas-and-me
 ```
 
 **Windows (PowerShell):**
 ```powershell
-cd Breakthrough
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
@@ -80,7 +79,6 @@ python run.py
 
 **macOS / Linux:**
 ```bash
-cd Breakthrough
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -137,7 +135,7 @@ python -m pytest -q
    - Кнопки «Открыть: ТОО «СарыаркаМеталл»» и «…«АкмолаАстык»» создают предприятия из шаблонов 3 и 4.
 3. **«Симулятор «Что если?»».** Пресет «План двойника» (ночной цикл, без прогрева, брак 2%) показывает рост прибыли. Попробуйте также ползунки цены сырья, объёма заказа, смен и простоев.
 4. **«Pro: Live-двойник».** Нажмите **«Симулировать подключение датчика»**. Два пакета придут в норме, затем авария: перегрев > 80 °C, вибрация > 4,5 мм/с, темп < 105 м²/ч и недовыпуск в ₸/ч. Узел станет Live Stream и покраснеет.
-5. **Внешний поток (эмулятор организаторов).** Во втором терминале, из папки `Breakthrough`, при запущенном сервере:
+5. **Внешний поток (эмулятор организаторов).** Во втором терминале, из корня репозитория, при запущенном сервере:
    ```bash
    python tools/iot_emulator.py --url http://127.0.0.1:8000/webhook --interval 2
    ```
@@ -153,7 +151,7 @@ curl -X POST http://127.0.0.1:8000/webhook -H "Content-Type: application/json" -
 ## 5. Как это устроено
 
 ```
-Breakthrough/
+Almas-and-me/
   run.py                    запуск (uvicorn, порт 8000)
   app/main.py               FastAPI: кабинет, API, /webhook, отдача UI
   app/engine/tariffs.py     двухзонный тариф: точное разнесение интервалов по зонам
