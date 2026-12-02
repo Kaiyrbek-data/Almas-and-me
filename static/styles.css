@@ -181,3 +181,37 @@ code { font-size: 11px; background: #eef2f5; padding: 1px 4px; border-radius: 4p
 .hint { color: var(--muted); font-weight: 400; cursor: help; }
 .kpi.accent .hint { color: #b8dbe6; }
 .btn:focus-visible, .tabs button:focus-visible, a:focus-visible { outline: 2px solid #9fd3e3; outline-offset: 2px; }
+
+/* ===== читаемый дашборд: «Главное», короткие карточки, скрытые подробности ===== */
+.guide { padding: 10px 14px; }
+.guide-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.guide-row .step { display: inline-flex; align-items: center; gap: 4px; }
+.guide-row .step i { font-style: normal; font-weight: 700; font-size: 12px; color: #fff; background: var(--brand);
+  border-radius: 50%; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; }
+.guide-row #guide-hide { margin-left: auto; }
+.hero-panel { display: flex; flex-wrap: wrap; gap: 12px; }
+.hero-cell { flex: 1 1 240px; border-radius: 10px; padding: 14px 16px; background: #f4f7f9; border: 1px solid var(--line); }
+.hero-cell.accent { background: #0d3b4c; color: #fff; border-color: #0d3b4c; }
+.hero-cell.warn { background: var(--crit-soft); border-color: #f1c4bf; }
+.hero-cell.good { background: var(--ok-soft); border-color: #bfe3cf; }
+.hero-cell .h-label { font-size: 13px; font-weight: 600; opacity: .8; }
+.hero-cell .h-value { font-size: 26px; font-weight: 800; margin: 2px 0; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.hero-cell .h-value.h-small { font-size: 17px; }
+.hero-cell .h-sub { font-size: 13px; opacity: .85; }
+.hero-cell.warn .h-value { color: var(--crit); } .hero-cell.good .h-value { color: var(--ok); }
+.hero-actions { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.finding .f-main { display: flex; gap: 10px; align-items: flex-start; }
+.finding .f-num { flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--brand-soft); color: var(--brand);
+  font-weight: 800; display: inline-flex; align-items: center; justify-content: center; }
+.finding .f-action { margin: 4px 0; }
+.finding .f-loss { text-align: right; }
+details.f-how summary, details.advice-more summary { cursor: pointer; color: var(--brand); font-size: 13px; font-weight: 600; margin-top: 6px; }
+details.f-how[open] { background: #f8fafb; border-radius: 6px; padding: 4px 8px 8px; }
+details.expert > summary { cursor: pointer; list-style: none; padding: 2px 0; }
+details.expert > summary::before { content: "▸ "; color: var(--brand); }
+details.expert[open] > summary::before { content: "▾ "; }
+details.expert h3 { margin-top: 14px; }
+.docs-intro .doc-types { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 8px 0; }
+.doc-type { display: flex; gap: 10px; align-items: center; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #fafcfd; }
+.doc-ico { font-size: 26px; }
+@media print { details.expert { display: block; } details.f-how { display: none; } }

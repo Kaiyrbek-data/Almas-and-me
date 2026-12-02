@@ -228,14 +228,14 @@ const emulatorCmd = () => `python tools/iot_emulator.py --url ${location.origin.
 function guideHTML(a) {
   if (guideHidden() || a.aux_mode) return "";
   return `<div class="panel guide no-print">
-    <div class="panel-head"><h2>Проверка за 5 минут</h2><button class="btn ghost" id="guide-hide">Скрыть подсказку</button></div>
-    <ol class="guide-steps">
-      <li><b>Потери в тенге двойник нашёл сам.</b> Три узких места с формулами и сверка с листом 5. <button class="btn small" data-go="findings">Показать</button></li>
-      <li><b>ИИ читает документы.</b> Паспорт станка → параметры узла, счёт за ЭЭ → тарифы и сверка. <button class="btn small" data-go="doc:passport_press">Разобрать паспорт</button> <button class="btn small" data-go="doc:bill">Сверить счёт</button></li>
-      <li><b>«Что если?»</b> План двойника: ночной цикл, без прогрева, брак 2%. <button class="btn small" data-go="sim">Применить план</button></li>
-      <li><b>Pro-режим.</b> Датчик или камера — авария ловится в реальном времени. <button class="btn small" data-go="live:sensor">Подключить датчик</button> <button class="btn small" data-go="live:camera">Камера CV</button></li>
-      <li><b>Эмулятор организаторов</b> во втором терминале: <code>${esc(emulatorCmd())}</code> <button class="btn small" data-go="copy">Копировать</button></li>
-    </ol></div>`;
+    <div class="guide-row"><b>Проверка за 5 минут:</b>
+      <span class="step"><i>1</i><button class="btn small" data-go="findings">Потери в ₸</button></span>
+      <span class="step"><i>2</i><button class="btn small" data-go="doc:passport_press">Паспорт станка</button><button class="btn small" data-go="doc:bill">Счёт за свет</button></span>
+      <span class="step"><i>3</i><button class="btn small" data-go="sim">«Что если?»</button></span>
+      <span class="step"><i>4</i><button class="btn small" data-go="live:sensor">Датчик</button><button class="btn small" data-go="live:camera">Камера</button></span>
+      <span class="step"><i>5</i><button class="btn small" data-go="copy" title="${esc(emulatorCmd())}">Команда эмулятора</button></span>
+      <button class="btn ghost small" id="guide-hide" title="Скрыть подсказку">✕</button>
+    </div></div>`;
 }
 
 function wireGuide() {
@@ -245,10 +245,12 @@ function wireGuide() {
     const [what, arg] = b.dataset.go.split(":");
     if (what === "findings") return $("#findings-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
     if (what === "doc") { setTab("data"); return parseSample(arg); }
+    if (what === "docs") return setTab("data");
     if (what === "sim") { S.simParams = { night_cycles: 1, idle_hours: 0, defect_pct: 2 }; return setTab("whatif"); }
     if (what === "live") { setTab("live"); return $(arg === "camera" ? "#live-cam" : "#live-start")?.click(); }
+    if (what === "expert") { const d = $("#expert"); if (d) { d.open = true; d.scrollIntoView({ behavior: "smooth", block: "start" }); } return; }
     if (what === "copy") {
-      try { await navigator.clipboard.writeText(emulatorCmd()); toast("Команда скопирована.", "ok"); }
+      try { await navigator.clipboard.writeText(emulatorCmd()); toast("Команда эмулятора скопирована — вставьте во второй терминал.", "ok"); }
       catch { toast(emulatorCmd()); }
     }
   });
@@ -256,12 +258,12 @@ function wireGuide() {
 
 /* ============================== дашборд ============================== */
 const KPI_HINTS = [
-  ["Измеримые потери", "Сумма узких мест в ₸/мес по строгим формулам (как лист 5 дата-пака). Риск аварии — справочно, в итог не входит."],
-  ["OEE", "OEE = доступность × производительность × качество. Производительность — факт к паспортной мощности пресса, качество — доля годной продукции."],
+  ["Потери", "Сумма проблем в ₸ за месяц по строгим формулам (как лист 5 дата-пака). Риск аварии — отдельно, в итог не входит."],
+  ["Эффективность", "OEE = доступность × темп × качество. Темп — факт к паспортной мощности пресса, качество — доля годной продукции."],
   ["Брак", "Брак ÷ фактический выпуск по сменному журналу. Норма — из профиля или benchmarks_kz.json."],
-  ["Энергоёмкость", "Все кВт·ч за месяц (журнал + паспорта × график) ÷ выпуск. Ориентир — benchmarks_kz.json."],
+  ["Энергия", "Все кВт·ч за месяц (журнал + паспорта × график) ÷ выпуск. Ориентир — benchmarks_kz.json."],
   ["Себестоимость", "(Сырьё + электроэнергия по тарифным зонам + ФОТ + косвенные) ÷ выпуск."],
-  ["Моточасы", "Накопленные моточасы из журнала и интервал ТО из паспорта. Дата ТО — по графику смен после конца журнала."],
+  ["До ТО", "Накопленные моточасы из журнала и интервал ТО из паспорта. Дата ТО — по графику смен после конца журнала."],
   ["Прибыль", "Выручка от годной продукции минус все затраты за месяц."],
   ["Маржа", "Прибыль ÷ выручка."],
   ["Точка безубыточности", "Постоянные затраты ÷ (цена × (1 − брак) − переменные затраты на единицу)."],
@@ -275,6 +277,42 @@ function kpi(label, value, sub = "", cls = "") {
     <div class="k-value">${value}</div><div class="k-sub">${sub}</div></div>`;
 }
 
+/* крупные суммы — коротко: 12,2 млн ₸, 284 тыс ₸ */
+const moneyShort = n => n == null || !isFinite(n) ? "—"
+  : Math.abs(n) >= 1e6 ? `${fmt(n / 1e6, Math.abs(n) >= 1e7 ? 1 : 2)} млн ₸`
+  : Math.abs(n) >= 1e4 ? `${fmt(n / 1e3, 0)} тыс ₸` : money(n);
+const ddmm = iso => iso ? iso.slice(8, 10) + "." + iso.slice(5, 7) : "";
+
+function heroHTML(a) {
+  const k = a.kpis, inTotal = a.findings.filter(f => f.in_total);
+  const urgent = a.findings.find(f => f.id === "wear") || a.findings.find(f => f.severity === "critical") || a.findings[0];
+  const ref = (a.reference_check || []).find(r => r.id === "total");
+  const lossSub = a.total_loss
+    ? `${inTotal.length} ${plural(inTotal.length, "проблема", "проблемы", "проблем")} — все исправимы`
+    : (k.needs_prices ? "введите тариф и цены в профиле — посчитаем в ₸" : "существенных потерь нет");
+  let urgentHTML = "";
+  if (a.wear && urgent && urgent.id === "wear") {
+    urgentHTML = `<div class="h-label">Срочно</div><div class="h-value">ТО вибропресса</div>
+      <div class="h-sub">осталось ${fmt(a.wear.remaining_hours)} моточасов${a.wear.free_days && a.wear.free_days.length ? ` · сделать в выходные ${ddmm(a.wear.free_days[0])}–${ddmm(a.wear.free_days[a.wear.free_days.length - 1])}` : ""}</div>`;
+  } else if (urgent) {
+    urgentHTML = `<div class="h-label">Главная проблема</div><div class="h-value h-small">${esc(urgent.title)}</div>`;
+  }
+  return `<div class="hero-panel">
+    <div class="hero-cell accent"><div class="h-label">Теряете каждый месяц</div>
+      <div class="h-value">${a.total_loss ? money(a.total_loss) : "—"}</div><div class="h-sub">${lossSub}</div></div>
+    ${urgentHTML ? `<div class="hero-cell warn">${urgentHTML}</div>` : ""}
+    ${a.plan_effect ? `<div class="hero-cell good"><div class="h-label">Если выполнить план</div>
+      <div class="h-value">+${moneyShort(a.plan_effect.annual_kzt)} в год</div>
+      <div class="h-sub">и без риска аварии на ${moneyShort(a.plan_effect.one_off_kzt)}</div></div>` : ""}
+    <div class="hero-actions no-print">
+      ${ref ? `<span class="badge ${ref.ok ? "ok" : "critical"}" title="Сверка с листом 5 дата-пака, допуск ±5%">${ref.ok ? "✓ совпадает с эталоном жюри" : "✗ расхождение с эталоном"}</span>` : ""}
+      <button class="btn small" data-go="docs">Загрузить свои документы</button>
+      ${!a.aux_mode ? '<button class="btn small" data-go="sim">Проверить план в «Что если?»</button>' : ""}
+      <button class="btn small" id="btn-print">Отчёт PDF</button>
+      <button class="btn ghost small" data-go="expert">Подробная аналитика ↓</button>
+    </div></div>`;
+}
+
 function renderDashboard() {
   const a = S.analysis, v = $("#view-dashboard");
   if (!a) { v.innerHTML = '<div class="panel">Нет данных.</div>'; return; }
@@ -284,17 +322,15 @@ function renderDashboard() {
   if (!a.aux_mode) {
     const oeeCls = k.oee != null && k.oee_target != null ? (k.oee >= k.oee_target ? "delta-good" : "delta-bad") : "";
     kpis = [
-      kpi("Измеримые потери в месяц", money(a.total_loss), `${totalIn.length} ${plural(totalIn.length, "узкое место", "узких места", "узких мест")} · справочно риск аварии ${money((a.findings.find(f => f.id === "wear") || {}).loss_kzt)}`, "accent"),
-      kpi("OEE линии (пресс)", pct(k.oee), `<span class="${oeeCls}">цель ${pct(k.oee_target, 0)}</span> · последняя неделя ${pct(k.oee_last_week)}`),
-      kpi("Брак за месяц", pct(k.defect_rate), `норма ${pct(k.defect_norm)} · последние 5 дней <span class="${k.defect_rate_last5 > k.defect_norm * 1.5 ? "delta-bad" : ""}">${pct(k.defect_rate_last5)}</span>`),
-      kpi(`Энергоёмкость, кВт·ч/${u}`, fmt(k.kwh_per_unit, 2), `ориентир РК ${fmt(k.kwh_per_unit_benchmark, 2)} · ${money(k.energy_cost)}/мес`),
-      kpi(`Себестоимость 1 ${u}`, money(k.cost_per_unit), `плановая ${money(k.planned_cost_per_unit)}`),
-      a.wear ? kpi("Моточасы вибропресса", `${fmt(a.wear.motohours)} / ${fmt(a.wear.interval)}`, `<span class="delta-bad">до ТО ${fmt(a.wear.remaining_hours)} мч ≈ ${fmt(a.wear.days_left, 1)} раб. дня</span>${a.wear.due_window ? `<br>ТО: ${esc(a.wear.due_window)}` : ""}`) : "",
+      kpi("Эффективность линии (OEE)", pct(k.oee), `<span class="${oeeCls}">цель ${pct(k.oee_target, 0)}</span> · неделя ${pct(k.oee_last_week)}`),
+      kpi("Брак", pct(k.defect_rate_last5 ?? k.defect_rate, 0), `<span class="${k.defect_rate_last5 > k.defect_norm * 1.5 ? "delta-bad" : ""}">последние дни</span> · норма ${pct(k.defect_norm, 0)}`),
+      kpi(`Энергия на 1 ${u}`, `${fmt(k.kwh_per_unit, 2)} кВт·ч`, `ориентир ${fmt(k.kwh_per_unit_benchmark, 2)}`),
+      kpi(`Себестоимость 1 ${u}`, money(k.cost_per_unit), `план ${money(k.planned_cost_per_unit)}`),
+      a.wear ? kpi("До ТО вибропресса", `${fmt(a.wear.remaining_hours)} мч`, `<span class="delta-bad">${fmt(a.wear.motohours)} из ${fmt(a.wear.interval)}</span>`) : "",
     ].join("");
   } else {
     kpis = [
-      kpi("Измеримые потери", a.total_loss ? money(a.total_loss) : "—", k.needs_prices ? "введите тариф и цены в профиле, чтобы считать ₸" : "за период журнала", "accent"),
-      kpi(`Энергоёмкость, кВт·ч/т`, fmt(k.kwh_per_unit, 1), `ориентир ${fmt(k.kwh_per_unit_benchmark)}`),
+      kpi(`Энергия на 1 т`, `${fmt(k.kwh_per_unit, 1)} кВт·ч`, `ориентир ${fmt(k.kwh_per_unit_benchmark)}`),
       k.yield_pct != null ? kpi("Выход муки", `${fmt(k.yield_pct, 1)}%`, `норма ${fmt(k.yield_norm_pct)}%`) : kpi("Выпуск", `${fmt(k.output_t, 1)} т`, "по последнему участку"),
       kpi("Дней в журнале", fmt(a.period.days), a.enterprise.industry_name || ""),
     ].join("");
@@ -307,91 +343,97 @@ function renderDashboard() {
       <td class="r num">${benchVal(b.benchmark, b.unit)}</td><td><span class="badge ${esc(b.status)}">${SEV[b.status] || esc(b.status)}</span></td>
       <td class="small muted">${esc(b.comment)}</td></tr>`).join("");
   const anomalies = a.anomalies || [];
+  const effect = a.plan_effect;
   v.innerHTML = `${guideHTML(a)}
+    <div class="print-only small muted">Отчёт цифрового двойника QazTwin Lite · ${new Date().toLocaleDateString("ru-RU")}</div>
     <div class="panel">
-      <div class="print-only small muted">Отчёт цифрового двойника QazTwin Lite · ${new Date().toLocaleDateString("ru-RU")}</div>
       <div class="panel-head"><h2>${esc(a.enterprise.name)}</h2>
-        <span class="muted small">${esc(a.enterprise.industry_name || "")}${a.period.from ? ` · журнал ${a.period.from} — ${a.period.to}, ${a.period.shifts} смен` : ""}
-          <button class="btn small no-print" id="btn-print" style="margin-left:8px">Отчёт для директора (печать / PDF)</button></span></div>
-      ${chainHTML(a.nodes)}
+        <span class="muted small">${a.period.from ? `журнал ${ddmm(a.period.from)}–${ddmm(a.period.to)}, ${a.period.shifts} смен` : esc(a.enterprise.industry_name || "")}</span></div>
+      ${heroHTML(a)}
     </div>
+    <div class="panel"><div class="panel-head"><h2>Производство</h2><span class="small muted">красный узел — проблема, «узкое место» ограничивает выпуск</span></div>
+      ${chainHTML(a.nodes)}</div>
     <div class="kpis">${kpis}</div>
     <div class="grid g2">
       <div class="panel" id="findings-panel">
-        <div class="panel-head"><h2>Узкие места и потери</h2><span class="small muted">строгие формулы, без LLM</span></div>
-        ${a.findings.length ? a.findings.map(findingHTML).join("") : '<p class="muted">Существенных отклонений не найдено.</p>'}
-        ${totalIn.length ? `<div class="total-line"><span>Итого измеримые потери в месяц</span><span class="v num">${money(a.total_loss)}</span></div>` : ""}
+        <div class="panel-head"><h2>Что сделать</h2><span class="small muted">по порядку важности · расчёт без ИИ</span></div>
+        ${a.findings.length ? a.findings.map((f, i) => findingHTML(f, i, a.plan[i])).join("") : '<p class="muted">Существенных проблем не найдено.</p>'}
+        ${totalIn.length ? `<div class="total-line"><span>Итого можно вернуть в месяц</span><span class="v num">${money(a.total_loss)}</span></div>` : ""}
       </div>
       <div>
         <div class="panel" id="advice-panel">
-          <div class="panel-head"><h2>ИИ-советник</h2><span id="advice-src" class="badge ai-off">…</span></div>
+          <div class="panel-head"><h2>Совет ИИ</h2><span id="advice-src" class="badge ai-off">…</span></div>
           <div id="advice-body"><span class="spinner"></span> Готовим рекомендации…</div>
         </div>
-        <div class="panel">
-          <h2>План оптимизации</h2>
-          <table><tr><th>#</th><th>Действие</th><th>Когда</th><th class="r">Эффект</th></tr>
-          ${a.plan.map(p => `<tr><td>${p.priority}</td><td>${esc(p.action)}</td><td><span class="badge ${p.severity}">${esc(p.when)}</span></td>
-             <td class="r num">${p.effect_kzt == null ? "—" : money(p.effect_kzt)}<div class="small muted">${esc(p.effect_kind)}</div></td></tr>`).join("")}
-          </table>
-        </div>
-        ${a.plan_effect ? `<div class="panel effect"><div class="panel-head"><h2>Эффект плана двойника</h2><span class="small muted">сейчас → после плана</span></div>
-          <div class="effect-nums"><div><div class="k-label">в месяц</div><div class="k-value">${money(a.plan_effect.monthly_kzt)}</div></div>
-            <div><div class="k-label">в год</div><div class="k-value">${money(a.plan_effect.annual_kzt)}</div></div>
-            ${a.plan_effect.one_off_kzt ? `<div><div class="k-label">предотвращённый разовый ущерб</div><div class="k-value">${money(a.plan_effect.one_off_kzt)}</div></div>` : ""}</div>
-          <table class="small">${a.plan_effect.rows.map(r => {
-            const f = x => r.unit === "₸" ? money(x) : r.unit === "%" ? `${fmt(x, 1)}%` : fmt(x, 2);
+        ${effect ? `<div class="panel effect"><div class="panel-head"><h2>Было → станет после плана</h2></div>
+          <table class="small">${effect.rows.map(r => {
+            const f = x => r.unit === "₸" ? moneyShort(x) : r.unit === "%" ? `${fmt(x, 1)}%` : fmt(x, 2);
             const good = r.lower_is_better ? r.after < r.before : r.after > r.before;
-            return `<tr><td>${esc(r.label)}</td><td class="r num">${f(r.before)}</td><td class="r">→</td><td class="r num ${good ? "delta-good" : ""}">${f(r.after)}</td></tr>`;
-          }).join("")}</table>
-          <p class="small muted">${esc(a.plan_effect.note)}</p></div>` : ""}
-        ${refRows ? `<div class="panel"><div class="panel-head"><h2>Сверка с эталоном</h2><span class="small muted">лист 5 дата-пака, допуск ±5%</span></div>
-          <table><tr><th>Статья</th><th class="r">Эталон</th><th class="r">Двойник</th><th class="r">Отклонение</th></tr>${refRows}</table></div>` : ""}
+            return `<tr><td>${esc(r.label)}</td><td class="r num">${f(r.before)}</td><td class="r">→</td><td class="r num ${good ? "delta-good" : ""}"><b>${f(r.after)}</b></td></tr>`;
+          }).join("")}</table></div>` : ""}
       </div>
     </div>
-    ${!a.aux_mode ? `<div class="grid g2">
-      <div class="panel"><div class="panel-head"><h2>Сравнение с отраслевыми ориентирами</h2><span class="small muted">benchmarks_kz.json</span></div>
-        ${benchRows ? `<table><tr><th>Показатель</th><th class="r">Двойник</th><th class="r">Ориентир</th><th>Статус</th><th>Комментарий</th></tr>${benchRows}</table>`
-                    : '<p class="muted">Для этой отрасли ориентиры не заданы.</p>'}</div>
-      <div class="panel"><div class="panel-head"><h2>Детектор аномалий журнала</h2><span class="small muted">статистика, без LLM</span></div>
-        ${anomalies.length ? anomalies.map(x => `<div class="finding ${x.severity === "warning" ? "high" : esc(x.severity)}">
-            <div class="f-head"><div><span class="badge ${esc(x.severity)}">${SEV[x.severity] || esc(x.severity)}</span> <span class="f-title">${esc(x.title)}</span></div></div>
-            <div>${esc(x.text)}</div><div class="small muted" style="margin-top:4px">Метод: ${esc(x.method)}</div></div>`).join("")
-          : '<p class="muted">Аномалий в журнале не найдено: показатели смен стабильны.</p>'}</div>
-    </div>` : ""}
-    ${ue ? `<div class="grid g2">
-      <div class="panel"><h2>Юнит-экономика за месяц</h2>
-        <table>
-          <tr><td>Выпуск (факт) / годная продукция</td><td class="r num">${fmt(ue.fact)} / ${fmt(ue.good)} ${u}</td></tr>
-          <tr><td>Выручка (годная × ${money(ue.price)})</td><td class="r num">${money(ue.revenue)}</td></tr>
-          <tr><td>Сырьё и материалы</td><td class="r num">${money(ue.raw)}</td></tr>
-          <tr><td>Электроэнергия (по тарифным зонам)</td><td class="r num">${money(ue.energy)}</td></tr>
-          <tr><td>ФОТ</td><td class="r num">${money(ue.payroll)}</td></tr>
-          <tr><td>Косвенные (выведены из плановой себестоимости ${money(ue.planned_cost_per_unit)}/${u})</td><td class="r num">${money(ue.indirect)}</td></tr>
-          <tr><th>Себестоимость 1 ${u} / 1 ${u} годной</th><th class="r num">${money(ue.cost_per_unit)} / ${money(ue.cost_per_good_unit)}</th></tr>
-          <tr><th>Прибыль / маржа</th><th class="r num">${money(ue.profit)} / ${fmt(ue.margin_pct, 1)}%</th></tr>
-          <tr><td>Точка безубыточности</td><td class="r num">${fmt(ue.break_even_units)} ${u}/мес</td></tr>
-        </table></div>
-      <div class="panel"><h2>Энергия по узлам</h2><div id="energy-chart" class="chart"></div>
-        <table class="small">${ue.energy_by_node.map(e => `<tr><td>${esc(e.node)}</td><td class="r num">${fmt(e.kwh)} кВт·ч</td><td class="r num">${money(e.cost)}</td><td class="muted">${esc(e.source)}</td></tr>`).join("")}</table>
-      </div>
-    </div>` : ""}`;
-  if (ue) {
+    <details class="panel expert" id="expert">
+      <summary><b>Подробная аналитика для специалиста</b> <span class="small muted">сверка с эталоном, ориентиры РК, аномалии, юнит-экономика, энергия по узлам</span></summary>
+      ${refRows ? `<h3>Сверка с эталоном (лист 5 дата-пака, допуск ±5%)</h3>
+        <table><tr><th>Статья</th><th class="r">Эталон</th><th class="r">Двойник</th><th class="r">Отклонение</th></tr>${refRows}</table>` : ""}
+      ${!a.aux_mode ? `<div class="grid g2" style="margin-top:12px">
+        <div><h3>Сравнение с отраслевыми ориентирами</h3>
+          ${benchRows ? `<table><tr><th>Показатель</th><th class="r">Двойник</th><th class="r">Ориентир</th><th>Статус</th><th>Комментарий</th></tr>${benchRows}</table>`
+                      : '<p class="muted">Для этой отрасли ориентиры не заданы.</p>'}</div>
+        <div><h3>Детектор аномалий журнала</h3>
+          ${anomalies.length ? anomalies.map(x => `<div class="finding ${x.severity === "warning" ? "high" : esc(x.severity)}">
+              <div class="f-head"><div><span class="badge ${esc(x.severity)}">${SEV[x.severity] || esc(x.severity)}</span> <span class="f-title">${esc(x.title)}</span></div></div>
+              <div>${esc(x.text)}</div><div class="small muted" style="margin-top:4px">Метод: ${esc(x.method)}</div></div>`).join("")
+            : '<p class="muted">Аномалий в журнале не найдено: показатели смен стабильны.</p>'}</div>
+      </div>` : ""}
+      ${ue ? `<div class="grid g2" style="margin-top:12px">
+        <div><h3>Юнит-экономика за месяц</h3>
+          <table>
+            <tr><td>Выпуск (факт) / годная продукция</td><td class="r num">${fmt(ue.fact)} / ${fmt(ue.good)} ${u}</td></tr>
+            <tr><td>Выручка (годная × ${money(ue.price)})</td><td class="r num">${money(ue.revenue)}</td></tr>
+            <tr><td>Сырьё и материалы</td><td class="r num">${money(ue.raw)}</td></tr>
+            <tr><td>Электроэнергия (по тарифным зонам)</td><td class="r num">${money(ue.energy)}</td></tr>
+            <tr><td>ФОТ</td><td class="r num">${money(ue.payroll)}</td></tr>
+            <tr><td>Косвенные (из плановой себестоимости ${money(ue.planned_cost_per_unit)}/${u})</td><td class="r num">${money(ue.indirect)}</td></tr>
+            <tr><th>Себестоимость 1 ${u} / 1 ${u} годной</th><th class="r num">${money(ue.cost_per_unit)} / ${money(ue.cost_per_good_unit)}</th></tr>
+            <tr><th>Прибыль / маржа</th><th class="r num">${money(ue.profit)} / ${fmt(ue.margin_pct, 1)}%</th></tr>
+            <tr><td>Точка безубыточности</td><td class="r num">${fmt(ue.break_even_units)} ${u}/мес</td></tr>
+          </table></div>
+        <div><h3>Энергия по узлам, ₸ в месяц</h3><div id="energy-chart" class="chart"></div>
+          <table class="small">${ue.energy_by_node.map(e => `<tr><td>${esc(e.node)}</td><td class="r num">${fmt(e.kwh)} кВт·ч</td><td class="r num">${money(e.cost)}</td><td class="muted">${esc(e.source)}</td></tr>`).join("")}</table>
+        </div>
+      </div>` : ""}
+    </details>`;
+  const drawEnergy = () => {
+    if (!ue || $("#energy-chart").childElementCount) return;
     Charts.barChart($("#energy-chart"), { groups: ue.energy_by_node.map(e => e.node.length > 26 ? e.node.slice(0, 24) + "…" : e.node), height: 200,
       series: [{ name: "₸ в месяц", color: "#0f6e8c", values: ue.energy_by_node.map(e => e.cost) }] });
-  }
-  const pb = $("#btn-print"); if (pb) pb.onclick = () => window.print();
+  };
+  const ex = $("#expert");
+  if (ex) ex.addEventListener("toggle", () => { if (ex.open) drawEnergy(); });
+  window.onbeforeprint = () => { if (ex) { ex.open = true; drawEnergy(); } };
+  const pb = $("#btn-print"); if (pb) pb.onclick = () => { if (ex) { ex.open = true; drawEnergy(); } window.print(); };
   wireGuide();
   loadAdvice();
 }
 
-function findingHTML(f) {
+const WHEN_CLS = { "сегодня": "critical", "на этой неделе": "high" };
+
+function findingHTML(f, i, p) {
+  const when = p && p.when;
+  const money_ = f.loss_kzt == null ? "" : `<div class="f-loss num">${money(f.loss_kzt)}
+    <div class="small muted">${f.in_total === false ? "разовый риск" : "в месяц"}</div></div>`;
+  const how = [f.formula ? `<div class="f-formula">${esc(f.formula)}</div>` : "",
+               f.period ? `<div class="small muted">Период: ${esc(f.period)}</div>` : "",
+               f.details ? `<div class="small">${esc(f.details)}</div>` : ""].join("");
   return `<div class="finding ${f.severity}">
-    <div class="f-head"><div><span class="badge ${f.severity}">${SEV[f.severity] || f.severity}</span> <span class="f-title">${esc(f.title)}</span></div>
-      <div class="f-loss num">${f.loss_kzt == null ? "" : money(f.loss_kzt)}${f.in_total === false && f.loss_kzt ? '<div class="small muted" style="text-align:right">справочно, не в итоге</div>' : f.loss_kzt != null ? '<div class="small muted" style="text-align:right">в месяц</div>' : ""}</div></div>
-    ${f.formula ? `<div class="f-formula">${esc(f.formula)}</div>` : ""}
-    ${f.period ? `<div class="small muted">Период: ${esc(f.period)}</div>` : ""}
-    <div>${esc(f.details || "")}</div>
-    <div class="f-action">→ ${esc(f.action)}</div></div>`;
+    <div class="f-head"><div class="f-main"><span class="f-num">${i + 1}</span>
+      <div><div class="f-title">${esc(f.title)}</div>
+        <div class="f-action">→ ${esc(f.action)}</div>
+        ${when ? `<span class="badge ${WHEN_CLS[when] || "medium"}">${esc(when)}</span>` : ""}</div></div>
+      ${money_}</div>
+    ${how ? `<details class="f-how"><summary>Как посчитано</summary>${how}</details>` : ""}</div>`;
 }
 
 async function loadAdvice() {
@@ -401,10 +443,12 @@ async function loadAdvice() {
     if (!src) return;
     src.className = "badge " + (adv.source === "claude" ? "ai-on" : "ai-off");
     src.textContent = adv.source === "claude" ? `Claude · ${adv.model}` : "шаблоны (без ключа API)";
+    const recs = adv.recommendations || [];
+    const item = r => `<div class="advice-item"><div class="row" style="justify-content:space-between"><b>${esc(r.title)}</b>
+        <span class="num">${r.effect_kzt == null ? "" : moneyShort(r.effect_kzt)}</span></div><div class="small">${esc(r.text)}</div></div>`;
     $("#advice-body").innerHTML = `<div class="advice-summary">${esc(adv.summary)}</div>
-      ${adv.recommendations.map(r => `<div class="advice-item"><div class="row" style="justify-content:space-between"><b>${esc(r.title)}</b>
-        <span class="num">${r.effect_kzt == null ? "" : money(r.effect_kzt)}</span></div><div>${esc(r.text)}</div></div>`).join("")}
-      <div class="small muted" style="margin-top:6px">${esc(adv.checked || adv.note || "")}</div>`;
+      ${recs.length ? `<details class="advice-more"><summary>Все рекомендации (${recs.length})</summary>${recs.map(item).join("")}
+        <div class="small muted" style="margin-top:6px">${esc(adv.checked || adv.note || "")}</div></details>` : ""}`;
   } catch (e) { const b = $("#advice-body"); if (b) b.textContent = e.message; }
 }
 
@@ -543,17 +587,25 @@ function renderData() {
   const j = e.journal || [];
   const aux = e.aux || {};
   v.innerHTML = `
+    <div class="panel docs-intro">
+      <h2>Какие документы принимает двойник</h2>
+      <div class="doc-types">
+        <div class="doc-type"><span class="doc-ico">📊</span><div><b>Сменный журнал</b><div class="small muted">Excel или CSV: выпуск, брак, энергия, моточасы</div></div></div>
+        <div class="doc-type"><span class="doc-ico">📄</span><div><b>Техпаспорт станка</b><div class="small muted">PDF или скан: мощность, ТО, пороги аварии</div></div></div>
+        <div class="doc-type"><span class="doc-ico">🧾</span><div><b>Счёт за электроэнергию</b><div class="small muted">PDF или скан: тарифы день/ночь, кВт·ч, сумма</div></div></div>
+      </div>
+      <p class="small muted">Ничего настраивать не нужно — что внутри файла, двойник поймёт сам. Нет файлов под рукой — нажмите кнопку-пример.</p>
+    </div>
     <div class="grid g2">
       <div class="panel">
-        <h2>Импорт Excel / CSV</h2>
-        <p class="small muted">Дата-пак целиком или отдельные листы: параметры, сменный журнал, журналы металлоцеха и мельницы, эталон потерь.
-          Тип листа определяется по заголовкам; доля брака пересчитывается из колонок «Брак» и «Выпуск факт».</p>
+        <h2>1. Сменный журнал (Excel / CSV)</h2>
+        <p class="small muted">Весь дата-пак или любой отдельный лист.</p>
         <div class="drop" id="drop-xlsx"><b>Перетащите файл сюда</b> или <button type="button" class="btn" data-pick="file-xlsx">Выбрать .xlsx / .csv</button><input type="file" accept=".xlsx,.csv" id="file-xlsx" hidden></div>
         <div class="samples"><span class="small muted">Нет файла под рукой?</span>
           <button type="button" class="btn small" data-sample-import="datapack">Загрузить дата-пак организаторов</button>
           <a class="small" href="/samples/datapack" download>скачать .xlsx</a></div>
         <div id="import-result" style="margin-top:10px"></div>
-        <h3 style="margin-top:14px">Загруженные источники</h3>
+        <h3 style="margin-top:14px">Уже загружено</h3>
         ${(e.sources || []).length ? `<table class="small">${e.sources.slice(-6).reverse().map(s => `<tr><td>${esc(s.file)}</td><td>${s.sheets.map(x => esc(x.title)).join(", ")}</td></tr>`).join("")}</table>` : '<p class="muted small">Пока ничего — заполните профиль вручную или загрузите файл.</p>'}
         ${(aux.metal || aux.mill) && e.industry === "concrete_jbi" ? `<div style="margin-top:12px" class="panel">
           <b>В файле найдены шаблоны других отраслей</b>
@@ -562,8 +614,9 @@ function renderData() {
           ${aux.mill ? `<button class="btn" data-aux="flour_mill">Открыть: ${esc(aux.mill.name || "мельница")}</button>` : ""}</div></div>` : ""}
       </div>
       <div class="panel">
-        <h2>Техпаспорт или счёт за ЭЭ (PDF) → узел или тарифы</h2>
-        <p class="small muted">${S.ai.enabled ? "Claude читает PDF и сканы (OCR) и возвращает параметры по схеме." : "Офлайн-режим: текстовый слой PDF + правила. Для сканов задайте ANTHROPIC_API_KEY."}</p>
+        <h2>2. Паспорт станка или счёт за свет (PDF)</h2>
+        <p class="small muted">Паспорт → параметры станка. Счёт → тарифы и сверка с двойником.
+          ${S.ai.enabled ? "PDF и сканы читает Claude." : "Сканы без текста читает Claude — нужен ANTHROPIC_API_KEY."}</p>
         <div class="drop" id="drop-pdf"><b>Перетащите PDF</b> или <button type="button" class="btn" data-pick="file-pdf">Выбрать PDF</button><input type="file" accept=".pdf" id="file-pdf" hidden></div>
         <div class="samples"><span class="small muted">Попробуйте на примере:</span>
           <button type="button" class="btn small" data-sample-doc="passport_press">Паспорт вибропресса</button>
