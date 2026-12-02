@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QazTwin Lite — цифровой двойник предприятия</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+
+<!-- ===================== ВХОД ===================== -->
+<section id="login-screen" class="hidden">
+  <div class="topbar"><div class="logo">QazTwin <span>Lite</span></div></div>
+  <div class="login-wrap">
+    <div class="hero">
+      <h1>Цифровой двойник завода за 15 минут — без датчиков и SCADA</h1>
+      <p>Для директора и технолога малого производства, которое ведёт учёт в Excel и бумажных журналах.</p>
+      <ul>
+        <li>Загрузите сменный журнал и техпаспорта — двойник соберёт цепочку производства.</li>
+        <li>Строгий расчёт себестоимости, кВт·ч на единицу, OEE и моточасов + потери в тенге.</li>
+        <li>ИИ-советник и симулятор «Что если?» с мгновенным пересчётом прибыли.</li>
+        <li>Pro-режим: подключите датчик — двойник поймает перегрев и падение темпа в реальном времени.</li>
+      </ul>
+      <button class="btn primary big" id="btn-demo">Войти в демо: ТОО «АстанаБетонПром» (эталонный кейс)</button>
+      <p class="small muted">Демо-кабинет сразу содержит дата-пак организаторов: параметры, сменный журнал, эталон потерь.</p>
+    </div>
+    <div class="panel">
+      <div class="row" style="margin-bottom:10px">
+        <button class="btn primary" id="tab-login">Вход</button>
+        <button class="btn" id="tab-register">Регистрация</button>
+      </div>
+      <form id="auth-form" class="grid">
+        <label class="field">E-mail<input type="email" name="email" required autocomplete="username"></label>
+        <label class="field">Пароль<input type="password" name="password" required minlength="6" autocomplete="current-password"></label>
+        <label class="field hidden" id="reg-name">Название предприятия<input type="text" name="ent_name" placeholder="ТОО «Моё производство»"></label>
+        <label class="field hidden" id="reg-industry">Отрасль
+          <select name="industry">
+            <option value="concrete_jbi">Производство ЖБИ и тротуарной плитки</option>
+            <option value="metal_fabrication">Цех металлоконструкций</option>
+            <option value="flour_mill">Мельничный комплекс</option>
+          </select>
+        </label>
+        <button class="btn primary" type="submit" id="auth-submit">Войти</button>
+      </form>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== ПРИЛОЖЕНИЕ ===================== -->
+<section id="app" class="hidden">
+  <header class="topbar">
+    <div class="logo">QazTwin <span>Lite</span></div>
+    <select id="ent-select" title="Предприятие"></select>
+    <button class="btn ghost" style="color:#bfe6f2" id="btn-new-ent">+ предприятие</button>
+    <div class="spacer"></div>
+    <span id="ai-badge" class="badge ai-off">ИИ</span>
+    <span id="user-email" class="small" style="color:#bfe6f2"></span>
+    <button class="btn ghost" style="color:#fff" id="btn-logout">Выйти</button>
+  </header>
+  <nav class="tabs" id="tabs">
+    <button data-tab="dashboard" class="active">Дашборд</button>
+    <button data-tab="chain">Профиль и цепочка</button>
+    <button data-tab="data">Данные и документы</button>
+    <button data-tab="whatif">Симулятор «Что если?»</button>
+    <button data-tab="live">Pro: Live-двойник</button>
+  </nav>
+  <main>
+    <div id="view-dashboard" class="view"></div>
+    <div id="view-chain" class="view hidden"></div>
+    <div id="view-data" class="view hidden"></div>
+    <div id="view-whatif" class="view hidden"></div>
+    <div id="view-live" class="view hidden"></div>
+  </main>
+</section>
+
+<div id="toast"></div>
+<script src="/static/charts.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

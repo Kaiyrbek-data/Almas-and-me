@@ -1,0 +1,747 @@
+/* QazTwin Lite — клиент. Все расчёты делает сервер (детерминированный движок), здесь только отображение. */
+const S = { user: null, enterprises: [], eid: null, ent: null, analysis: null, tab: "dashboard",
+            sim: null, simParams: {}, liveTimer: null, ai: null, liveNode: "node_2_vibropress", authMode: "login" };
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (n, d = 0) => n == null || !isFinite(n) ? "—" : Number(n).toLocaleString("ru-RU", { minimumFractionDigits: 0, maximumFractionDigits: d });
+const money = (n, d = 0) => n == null ? "—" : `${fmt(n, d)} ₸`;
+const pct = (f, d = 1) => f == null ? "—" : `${fmt(f * 100, d)}%`;
+const SEV = { critical: "Критично", high: "Высокий", medium: "Средний", info: "Инфо", warning: "Внимание", ok: "Норма" };
+const KIND_RU = { mixer: "Смешивание", press: "Формовка", steam_chamber: "Тепловая обработка", packaging: "Упаковка", generic: "Участок" };
+
+function toast(msg, kind = "") {
+  const d = document.createElement("div");
+  d.className = kind; d.textContent = msg;
+  $("#toast").appendChild(d);
+  setTimeout(() => d.remove(), kind === "err" ? 7000 : 3500);
+}
+
+async function api(path, opts = {}) {
+  const o = { credentials: "same-origin", ...opts };
+  if (o.json !== undefined) {
+    o.body = JSON.stringify(o.json);
+    o.headers = { "Content-Type": "application/json" };
+    delete o.json;
+  }
+  const sep = path.includes("?") ? "&" : "?";
+  const url = S.eid && path.startsWith("/api/") && !path.startsWith("/api/enterprises") ? `${path}${sep}eid=${S.eid}` : path;
+  const r = await fetch(url, o);
+  let data = null;
+  try { data = await r.json(); } catch { /* пусто */ }
+  if (!r.ok) {
+    const msg = (data && (data.error || (Array.isArray(data.detail) ? data.detail.map(x => x.msg).join("; ") : data.detail))) || `Ошибка ${r.status}`;
+    if (r.status === 401) showLogin();
+    throw new Error(msg);
+  }
+  return data;
+}
+
+/* ============================== вход ============================== */
+function showLogin() {
+  stopLive();
+  $("#app").classList.add("hidden");
+  $("#login-screen").classList.remove("hidden");
+}
+
+function setAuthMode(mode) {
+  S.authMode = mode;
+  $("#tab-login").classList.toggle("primary", mode === "login");
+  $("#tab-register").classList.toggle("primary", mode === "register");
+  $("#reg-name").classList.toggle("hidden", mode !== "register");
+  $("#reg-industry").classList.toggle("hidden", mode !== "register");
+  $("#auth-submit").textContent = mode === "login" ? "Войти" : "Создать кабинет";
+}
+
+async function onAuth(e) {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try {
+    if (S.authMode === "login") {
+      await api("/api/login", { method: "POST", json: { email: f.get("email"), password: f.get("password") } });
+    } else {
+      const r = await api("/api/register", { method: "POST", json: { email: f.get("email"), password: f.get("password") } });
+      const c = await api("/api/enterprises", { method: "POST", json: { name: f.get("ent_name") || "Моё предприятие", industry: f.get("industry") } });
+      S.eid = c.id;
+      S.tab = "chain";
+      toast("Кабинет создан. Заполните профиль и цепочку — или загрузите журнал во вкладке «Данные».", "ok");
+    }
+    await boot();
+  } catch (err) { toast(err.message, "err"); }
+}
+
+async function demoLogin() {
+  const b = $("#btn-demo");
+  b.disabled = true; b.innerHTML = '<span class="spinner"></span> Загружаем дата-пак…';
+  try { await api("/api/demo-login", { method: "POST" }); S.eid = null; S.tab = "dashboard"; await boot(); }
+  catch (err) { toast(err.message, "err"); }
+  finally { b.disabled = false; b.textContent = "Войти в демо: ТОО «АстанаБетонПром» (эталонный кейс)"; }
+}
+
+async function boot() {
+  const me = await api("/api/me");
+  S.ai = me.ai;
+  if (!me.user) return showLogin();
+  S.user = me.user;
+  S.enterprises = me.enterprises || [];
+  $("#login-screen").classList.add("hidden");
+  $("#app").classList.remove("hidden");
+  $("#user-email").textContent = me.user.email;
+  const ai = $("#ai-badge");
+  ai.className = "badge " + (me.ai.enabled ? "ai-on" : "ai-off");
+  ai.textContent = me.ai.enabled ? `ИИ: Claude (${me.ai.model})` : "ИИ: офлайн-режим";
+  ai.title = me.ai.mode;
+  if (!S.enterprises.length) { renderNewEnterprise(); return; }
+  if (!S.eid || !S.enterprises.some(e => e.id === S.eid)) S.eid = S.enterprises[0].id;
+  fillEntSelect();
+  await loadEnterprise();
+}
+
+function fillEntSelect() {
+  $("#ent-select").innerHTML = S.enterprises.map(e => `<option value="${e.id}" ${e.id === S.eid ? "selected" : ""}>${esc(e.name)}</option>`).join("");
+}
+
+async function loadEnterprise() {
+  const r = await api("/api/enterprise");
+  S.ent = r.enterprise;
+  S.templates = r.templates;
+  S.industries = r.industries;
+  S.sim = null; S.simParams = {};
+  await refreshAnalysis();
+  setTab(S.tab);
+}
+
+async function refreshAnalysis() {
+  S.analysis = await api("/api/analysis");
+}
+
+function setTab(tab) {
+  if (tab === "new") { stopLive(); return renderNewEnterprise(); }
+  S.tab = tab;
+  $$("#tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  $$(".view").forEach(v => v.classList.add("hidden"));
+  const v = $(`#view-${tab}`);
+  v.classList.remove("hidden");
+  stopLive();
+  ({ dashboard: renderDashboard, chain: renderChain, data: renderData, whatif: renderWhatIf, live: renderLive, new: renderNewEnterprise }[tab] || renderDashboard)();
+}
+
+function renderNewEnterprise() {
+  $("#login-screen").classList.add("hidden");
+  $("#app").classList.remove("hidden");
+  $$(".view").forEach(v => v.classList.add("hidden"));
+  const v = $("#view-chain");
+  v.classList.remove("hidden");
+  v.innerHTML = `
+    <div class="panel" style="max-width:720px">
+      <h2>Новое предприятие</h2>
+      <p class="muted">Создайте двойник с нуля по шаблону отрасли или загрузите эталонный кейс организаторов.</p>
+      <div class="form-grid">
+        <label class="field">Название<input id="ne-name" value="Моё предприятие"></label>
+        <label class="field">Отрасль<select id="ne-ind">
+          <option value="concrete_jbi">Производство ЖБИ и тротуарной плитки</option>
+          <option value="metal_fabrication">Цех металлоконструкций</option>
+          <option value="flour_mill">Мельничный комплекс</option></select></label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" id="ne-create">Создать по шаблону</button>
+        <button class="btn" id="ne-pack">Загрузить эталон «АстанаБетонПром»</button>
+        ${S.enterprises.length ? '<button class="btn ghost" id="ne-cancel">Отмена</button>' : ""}
+      </div>
+    </div>`;
+  $("#ne-create").onclick = async () => {
+    try {
+      const r = await api("/api/enterprises", { method: "POST", json: { name: $("#ne-name").value, industry: $("#ne-ind").value } });
+      S.enterprises = r.enterprises; S.eid = r.id; fillEntSelect(); S.tab = "chain"; await loadEnterprise();
+    } catch (e) { toast(e.message, "err"); }
+  };
+  $("#ne-pack").onclick = async () => {
+    try {
+      const r = await api("/api/enterprises", { method: "POST", json: { from_datapack: true } });
+      S.enterprises = r.enterprises; S.eid = r.id; fillEntSelect(); S.tab = "dashboard"; await loadEnterprise();
+    } catch (e) { toast(e.message, "err"); }
+  };
+  const c = $("#ne-cancel");
+  if (c) c.onclick = () => setTab("dashboard");
+}
+
+/* ============================== цепочка (визуальная схема) ============================== */
+function chainHTML(nodes, opts = {}) {
+  const live = opts.live || {};
+  const parts = [`<div class="cnode endpoint"><div class="c-name">Сырьё</div><div class="c-meta">${S.ent.industry === "flour_mill" ? "зерно" : S.ent.industry === "metal_fabrication" ? "металлопрокат" : "цемент, песок, отсев"}</div></div>`];
+  nodes.forEach(n => {
+    const lv = live[n.id];
+    const status = lv ? lv.status : n.status;
+    const load = n.load_pct;
+    const isAvail = (n.load_basis || "").startsWith("доступность");
+    const barCls = load == null ? "" : isAvail ? (load < 80 ? "hot" : load < 90 ? "warm" : "") : load >= 90 ? "hot" : load >= 75 ? "warm" : "";
+    const isBn = S.analysis && S.analysis.bottleneck === n.id;
+    parts.push(`<div class="arrow">→</div>
+      <div class="cnode ${status} ${lv && lv.status === "critical" ? "pulse" : ""}" data-node="${esc(n.id)}">
+        <div class="c-name">${esc(n.name)}</div>
+        <div class="c-meta">${esc(KIND_RU[n.kind] || "")}${n.power_kw ? ` · ${fmt(n.power_kw)} кВт` : ""}</div>
+        ${load != null ? `<div class="bar ${barCls}"><i style="width:${Math.min(100, load)}%"></i></div>
+          <div class="c-meta" title="${esc(n.load_basis || "")}">${isAvail ? "Доступность" : "Загрузка"} ${fmt(load, 0)}%</div>` : `<div class="c-meta" style="margin-top:6px">загрузка: нет данных</div>`}
+        <div class="c-tags">
+          <span class="badge ${n.mode === "live" || (opts.modes && opts.modes[n.id] === "live") ? "live" : "manual"}">${n.mode === "live" || (opts.modes && opts.modes[n.id] === "live") ? "Live Stream" : "Manual"}</span>
+          ${status !== "ok" ? `<span class="badge ${status}">${SEV[status]}</span>` : ""}
+          ${isBn ? '<span class="badge info">узкое место</span>' : ""}
+        </div>
+        ${lv && lv.metrics ? `<div class="c-meta" style="margin-top:4px">${fmt(lv.metrics.temperature_c, 1)} °C · ${fmt(lv.metrics.vibration_mm_s, 2)} мм/с · ${fmt(lv.metrics.throughput_per_hour, 1)}/ч</div>` : ""}
+      </div>`);
+  });
+  parts.push(`<div class="arrow">→</div><div class="cnode endpoint"><div class="c-name">Склад / отгрузка</div><div class="c-meta">готовая продукция</div></div>`);
+  return `<div class="chain">${parts.join("")}</div>`;
+}
+
+/* ============================== дашборд ============================== */
+function kpi(label, value, sub = "", cls = "") {
+  return `<div class="kpi ${cls}"><div class="k-label">${label}</div><div class="k-value">${value}</div><div class="k-sub">${sub}</div></div>`;
+}
+
+function renderDashboard() {
+  const a = S.analysis, v = $("#view-dashboard");
+  if (!a) { v.innerHTML = '<div class="panel">Нет данных.</div>'; return; }
+  const k = a.kpis, u = a.enterprise.unit || "ед.";
+  const totalIn = a.findings.filter(f => f.in_total);
+  let kpis = "";
+  if (!a.aux_mode) {
+    const oeeCls = k.oee != null && k.oee_target != null ? (k.oee >= k.oee_target ? "delta-good" : "delta-bad") : "";
+    kpis = [
+      kpi("Измеримые потери в месяц", money(a.total_loss), `${totalIn.length} узких места · справочно риск аварии ${money((a.findings.find(f => f.id === "wear") || {}).loss_kzt)}`, "accent"),
+      kpi("OEE линии (пресс)", pct(k.oee), `<span class="${oeeCls}">цель ${pct(k.oee_target, 0)}</span> · последняя неделя ${pct(k.oee_last_week)}`),
+      kpi("Брак за месяц", pct(k.defect_rate), `норма ${pct(k.defect_norm)} · последние 5 дней <span class="${k.defect_rate_last5 > k.defect_norm * 1.5 ? "delta-bad" : ""}">${pct(k.defect_rate_last5)}</span>`),
+      kpi(`Энергоёмкость, кВт·ч/${u}`, fmt(k.kwh_per_unit, 2), `ориентир РК ${fmt(k.kwh_per_unit_benchmark, 2)} · ${money(k.energy_cost)}/мес`),
+      kpi(`Себестоимость 1 ${u}`, money(k.cost_per_unit), `плановая ${money(k.planned_cost_per_unit)}`),
+      a.wear ? kpi("Моточасы вибропресса", `${fmt(a.wear.motohours)} / ${fmt(a.wear.interval)}`, `<span class="delta-bad">до ТО ${fmt(a.wear.remaining_hours)} мч ≈ ${fmt(a.wear.days_left, 1)} раб. дня</span>`) : "",
+    ].join("");
+  } else {
+    kpis = [
+      kpi("Измеримые потери", a.total_loss ? money(a.total_loss) : "—", k.needs_prices ? "введите тариф и цены в профиле, чтобы считать ₸" : "за период журнала", "accent"),
+      kpi(`Энергоёмкость, кВт·ч/т`, fmt(k.kwh_per_unit, 1), `ориентир ${fmt(k.kwh_per_unit_benchmark)}`),
+      k.yield_pct != null ? kpi("Выход муки", `${fmt(k.yield_pct, 1)}%`, `норма ${fmt(k.yield_norm_pct)}%`) : kpi("Выпуск", `${fmt(k.output_t, 1)} т`, "по последнему участку"),
+      kpi("Дней в журнале", fmt(a.period.days), a.enterprise.industry_name || ""),
+    ].join("");
+  }
+  const refRows = (a.reference_check || []).map(r => `<tr><td>${esc(r.label)}</td><td class="r num">${money(r.reference, 1)}</td>
+      <td class="r num">${money(r.ours, 1)}</td><td class="r num ${r.ok ? "delta-good" : "delta-bad"}">${r.deviation_pct == null ? "—" : fmt(r.deviation_pct, 2) + "%"} ${r.ok ? "✓" : "✗"}</td></tr>`).join("");
+  const ue = a.unit_economics;
+  v.innerHTML = `
+    <div class="panel">
+      <div class="panel-head"><h2>${esc(a.enterprise.name)}</h2>
+        <span class="muted small">${esc(a.enterprise.industry_name || "")}${a.period.from ? ` · журнал ${a.period.from} — ${a.period.to}, ${a.period.shifts} смен` : ""}</span></div>
+      ${chainHTML(a.nodes)}
+    </div>
+    <div class="kpis">${kpis}</div>
+    <div class="grid g2">
+      <div class="panel">
+        <div class="panel-head"><h2>Узкие места и потери</h2><span class="small muted">строгие формулы, без LLM</span></div>
+        ${a.findings.length ? a.findings.map(findingHTML).join("") : '<p class="muted">Существенных отклонений не найдено.</p>'}
+        ${totalIn.length ? `<div class="total-line"><span>Итого измеримые потери в месяц</span><span class="v num">${money(a.total_loss)}</span></div>` : ""}
+      </div>
+      <div>
+        <div class="panel" id="advice-panel">
+          <div class="panel-head"><h2>ИИ-советник</h2><span id="advice-src" class="badge ai-off">…</span></div>
+          <div id="advice-body"><span class="spinner"></span> Готовим рекомендации…</div>
+        </div>
+        <div class="panel">
+          <h2>План оптимизации</h2>
+          <table><tr><th>#</th><th>Действие</th><th>Когда</th><th class="r">Эффект</th></tr>
+          ${a.plan.map(p => `<tr><td>${p.priority}</td><td>${esc(p.action)}</td><td><span class="badge ${p.severity}">${esc(p.when)}</span></td>
+             <td class="r num">${p.effect_kzt == null ? "—" : money(p.effect_kzt)}<div class="small muted">${esc(p.effect_kind)}</div></td></tr>`).join("")}
+          </table>
+        </div>
+        ${refRows ? `<div class="panel"><div class="panel-head"><h2>Сверка с эталоном</h2><span class="small muted">лист 5 дата-пака, допуск ±5%</span></div>
+          <table><tr><th>Статья</th><th class="r">Эталон</th><th class="r">Двойник</th><th class="r">Отклонение</th></tr>${refRows}</table></div>` : ""}
+      </div>
+    </div>
+    ${ue ? `<div class="grid g2">
+      <div class="panel"><h2>Юнит-экономика за месяц</h2>
+        <table>
+          <tr><td>Выпуск (факт) / годная продукция</td><td class="r num">${fmt(ue.fact)} / ${fmt(ue.good)} ${u}</td></tr>
+          <tr><td>Выручка (годная × ${money(ue.price)})</td><td class="r num">${money(ue.revenue)}</td></tr>
+          <tr><td>Сырьё и материалы</td><td class="r num">${money(ue.raw)}</td></tr>
+          <tr><td>Электроэнергия (по тарифным зонам)</td><td class="r num">${money(ue.energy)}</td></tr>
+          <tr><td>ФОТ</td><td class="r num">${money(ue.payroll)}</td></tr>
+          <tr><td>Косвенные (выведены из плановой себестоимости ${money(ue.planned_cost_per_unit)}/${u})</td><td class="r num">${money(ue.indirect)}</td></tr>
+          <tr><th>Себестоимость 1 ${u} / 1 ${u} годной</th><th class="r num">${money(ue.cost_per_unit)} / ${money(ue.cost_per_good_unit)}</th></tr>
+          <tr><th>Прибыль / маржа</th><th class="r num">${money(ue.profit)} / ${fmt(ue.margin_pct, 1)}%</th></tr>
+          <tr><td>Точка безубыточности</td><td class="r num">${fmt(ue.break_even_units)} ${u}/мес</td></tr>
+        </table></div>
+      <div class="panel"><h2>Энергия по узлам</h2><div id="energy-chart" class="chart"></div>
+        <table class="small">${ue.energy_by_node.map(e => `<tr><td>${esc(e.node)}</td><td class="r num">${fmt(e.kwh)} кВт·ч</td><td class="r num">${money(e.cost)}</td><td class="muted">${esc(e.source)}</td></tr>`).join("")}</table>
+      </div>
+    </div>` : ""}`;
+  if (ue) {
+    Charts.barChart($("#energy-chart"), { groups: ue.energy_by_node.map(e => e.node.length > 26 ? e.node.slice(0, 24) + "…" : e.node), height: 200,
+      series: [{ name: "₸ в месяц", color: "#0f6e8c", values: ue.energy_by_node.map(e => e.cost) }] });
+  }
+  loadAdvice();
+}
+
+function findingHTML(f) {
+  return `<div class="finding ${f.severity}">
+    <div class="f-head"><div><span class="badge ${f.severity}">${SEV[f.severity] || f.severity}</span> <span class="f-title">${esc(f.title)}</span></div>
+      <div class="f-loss num">${f.loss_kzt == null ? "" : money(f.loss_kzt)}${f.in_total === false && f.loss_kzt ? '<div class="small muted" style="text-align:right">справочно, не в итоге</div>' : f.loss_kzt != null ? '<div class="small muted" style="text-align:right">в месяц</div>' : ""}</div></div>
+    ${f.formula ? `<div class="f-formula">${esc(f.formula)}</div>` : ""}
+    ${f.period ? `<div class="small muted">Период: ${esc(f.period)}</div>` : ""}
+    <div>${esc(f.details || "")}</div>
+    <div class="f-action">→ ${esc(f.action)}</div></div>`;
+}
+
+async function loadAdvice() {
+  try {
+    const adv = await api("/api/advice");
+    const src = $("#advice-src");
+    if (!src) return;
+    src.className = "badge " + (adv.source === "claude" ? "ai-on" : "ai-off");
+    src.textContent = adv.source === "claude" ? `Claude · ${adv.model}` : "шаблоны (без ключа API)";
+    $("#advice-body").innerHTML = `<div class="advice-summary">${esc(adv.summary)}</div>
+      ${adv.recommendations.map(r => `<div class="advice-item"><div class="row" style="justify-content:space-between"><b>${esc(r.title)}</b>
+        <span class="num">${r.effect_kzt == null ? "" : money(r.effect_kzt)}</span></div><div>${esc(r.text)}</div></div>`).join("")}
+      <div class="small muted" style="margin-top:6px">${esc(adv.checked || adv.note || "")}</div>`;
+  } catch (e) { const b = $("#advice-body"); if (b) b.textContent = e.message; }
+}
+
+/* ============================== профиль и цепочка ============================== */
+const NODE_FIELDS = [
+  ["power_kw", "Мощность, кВт"], ["capacity_per_hour", "Производительность, ед./ч"], ["motohours", "Моточасы (накоп.)"],
+  ["maintenance_interval", "Интервал ТО, мч"], ["cycles_per_day", "Циклов в сутки"], ["cycle_hours", "Длительность цикла, ч"],
+  ["cycle_kwh", "кВт·ч за цикл"], ["idle_hours_per_day", "Холостой ход, ч/сут"],
+];
+const TH_FIELDS = [["max_temp_c", "Порог t°, °C"], ["max_vib_mm_s", "Порог вибрации, мм/с"], ["min_throughput", "Мин. темп, ед./ч"]];
+
+function renderChain() {
+  const e = S.ent, v = $("#view-chain");
+  const num = (sec, key, label, step = "any") => `<label class="field">${label}<input data-sec="${sec}" data-key="${key}" type="number" step="${step}" value="${e[sec]?.[key] ?? ""}"></label>`;
+  v.innerHTML = `
+    <div class="panel">
+      <div class="panel-head"><h2>Профиль предприятия</h2><span class="small muted">ручной ввод без оборудования — 15 минут</span></div>
+      <fieldset><legend>Общее</legend><div class="form-grid">
+        <label class="field">Название<input id="p-name" value="${esc(e.name)}"></label>
+        <label class="field">Отрасль<select id="p-industry">${Object.entries(S.industries).map(([k, n]) => `<option value="${k}" ${k === e.industry ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label>
+        <label class="field">Единица продукции<input id="p-unit" value="${esc(e.product_unit || "")}"></label>
+      </div></fieldset>
+      <fieldset><legend>Режим работы и тарифы</legend><div class="form-grid">
+        ${num("schedule", "shifts", "Смен в сутки (1–3)", 1)}${num("schedule", "shift_hours", "Длительность смены, ч")}
+        ${num("schedule", "first_shift_start", "Начало 1-й смены, ч")}${num("schedule", "days_per_month", "Рабочих дней в месяце", 1)}
+        ${num("tariffs", "day", "Дневной тариф, ₸/кВт·ч")}${num("tariffs", "night", "Ночной тариф, ₸/кВт·ч")}
+        ${num("tariffs", "day_start", "Дневная зона с, ч", 1)}${num("tariffs", "day_end", "Дневная зона до, ч", 1)}
+      </div></fieldset>
+      <fieldset><legend>Экономика</legend><div class="form-grid">
+        ${num("economics", "nominal_output_per_day", "Номинальный выпуск, ед./сут")}${num("economics", "price_per_unit", "Отпускная цена, ₸/ед.")}
+        ${num("economics", "raw_cost_per_unit", "Сырьё на 1 ед., ₸")}${num("economics", "payroll_month", "ФОТ с налогами, ₸/мес")}
+        ${num("economics", "headcount", "Персонал, чел.", 1)}${num("economics", "planned_cost_per_unit", "Плановая себестоимость, ₸/ед.")}
+        ${num("economics", "defect_norm", "Норма брака (доля, 0,02 = 2%)")}${num("economics", "unplanned_repair_cost", "Внеплановый ремонт, ₸")}
+      </div></fieldset>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Конструктор производственной цепочки</h2>
+        <div class="row"><button class="btn" id="add-node">+ Добавить этап</button></div></div>
+      <p class="small muted">Сырьё → этапы → склад. Порядок этапов = порядок на схеме. Пороги аварии используются в Pro-режиме.</p>
+      <div id="nodes-edit"></div>
+    </div>
+    <div class="row" style="position:sticky;bottom:10px"><button class="btn primary big" id="save-ent">Сохранить и пересчитать двойник</button>
+      <span class="small muted">Ошибки ввода подсвечиваются сообщением — данные не сохранятся, пока их не исправить.</span></div>`;
+  S.editNodes = JSON.parse(JSON.stringify(e.nodes));
+  drawNodeEditor();
+  $("#add-node").onclick = () => {
+    S.editNodes.push({ id: "", name: `Этап ${S.editNodes.length + 1}`, kind: "generic", power_kw: 0, mode: "manual", thresholds: {} });
+    drawNodeEditor();
+  };
+  $("#save-ent").onclick = saveEnterprise;
+}
+
+function drawNodeEditor() {
+  const box = $("#nodes-edit");
+  box.innerHTML = S.editNodes.map((n, i) => `
+    <fieldset data-i="${i}"><legend>${i + 1}. ${esc(n.name)} <span class="small muted">${esc(n.id || "новый")}</span></legend>
+      <div class="form-grid">
+        <label class="field">Название<input data-f="name" value="${esc(n.name)}"></label>
+        <label class="field">Тип<select data-f="kind">${Object.entries(KIND_RU).map(([k, l]) => `<option value="${k}" ${k === n.kind ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+        ${NODE_FIELDS.map(([k, l]) => `<label class="field">${l}<input type="number" step="any" data-f="${k}" value="${n[k] ?? ""}"></label>`).join("")}
+        ${TH_FIELDS.map(([k, l]) => `<label class="field">${l}<input type="number" step="any" data-th="${k}" value="${n.thresholds?.[k] ?? ""}"></label>`).join("")}
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn" data-act="up" ${i === 0 ? "disabled" : ""}>↑</button>
+        <button class="btn" data-act="down" ${i === S.editNodes.length - 1 ? "disabled" : ""}>↓</button>
+        <button class="btn danger" data-act="del">Удалить этап</button>
+        ${n.passport?.model ? `<span class="badge info">паспорт: ${esc(n.passport.model)}</span>` : ""}
+      </div>
+    </fieldset>`).join("");
+  $$("fieldset[data-i]", box).forEach(fs => {
+    const i = +fs.dataset.i;
+    $$("[data-f]", fs).forEach(inp => inp.onchange = () => {
+      const k = inp.dataset.f;
+      S.editNodes[i][k] = inp.type === "number" ? (inp.value === "" ? null : inp.value) : inp.value;
+    });
+    $$("[data-th]", fs).forEach(inp => inp.onchange = () => {
+      S.editNodes[i].thresholds = S.editNodes[i].thresholds || {};
+      S.editNodes[i].thresholds[inp.dataset.th] = inp.value === "" ? null : inp.value;
+    });
+    $$("[data-act]", fs).forEach(b => b.onclick = () => {
+      const act = b.dataset.act, arr = S.editNodes;
+      if (act === "del") { if (arr.length <= 1) return toast("В цепочке должен остаться хотя бы один этап.", "err"); arr.splice(i, 1); }
+      if (act === "up") [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
+      if (act === "down") [arr[i + 1], arr[i]] = [arr[i], arr[i + 1]];
+      drawNodeEditor();
+    });
+  });
+}
+
+async function saveEnterprise() {
+  const e = S.ent;
+  const body = { name: $("#p-name").value, industry: $("#p-industry").value, product_unit: $("#p-unit").value,
+                 schedule: { ...e.schedule }, tariffs: { ...e.tariffs }, economics: { ...e.economics }, nodes: S.editNodes };
+  $$("[data-sec]").forEach(inp => { body[inp.dataset.sec][inp.dataset.key] = inp.value === "" ? null : inp.value; });
+  try {
+    const r = await api("/api/enterprise", { method: "PUT", json: body });
+    S.ent = r.enterprise;
+    const me = await api("/api/me"); S.enterprises = me.enterprises; fillEntSelect();
+    await refreshAnalysis();
+    toast("Сохранено. Двойник пересчитан.", "ok");
+    setTab("dashboard");
+  } catch (err) { toast(err.message, "err"); }
+}
+
+/* ============================== данные и документы ============================== */
+function renderData() {
+  const e = S.ent, v = $("#view-data");
+  const j = e.journal || [];
+  const aux = e.aux || {};
+  v.innerHTML = `
+    <div class="grid g2">
+      <div class="panel">
+        <h2>Импорт Excel / CSV</h2>
+        <p class="small muted">Дата-пак целиком или отдельные листы: параметры, сменный журнал, журналы металлоцеха и мельницы, эталон потерь.
+          Тип листа определяется по заголовкам; доля брака пересчитывается из колонок «Брак» и «Выпуск факт».</p>
+        <div class="drop" id="drop-xlsx"><b>Перетащите файл сюда</b> или <label class="btn">Выбрать .xlsx / .csv<input type="file" accept=".xlsx,.csv" id="file-xlsx" hidden></label></div>
+        <div id="import-result" style="margin-top:10px"></div>
+        <h3 style="margin-top:14px">Загруженные источники</h3>
+        ${(e.sources || []).length ? `<table class="small">${e.sources.slice(-6).reverse().map(s => `<tr><td>${esc(s.file)}</td><td>${s.sheets.map(x => esc(x.title)).join(", ")}</td></tr>`).join("")}</table>` : '<p class="muted small">Пока ничего — заполните профиль вручную или загрузите файл.</p>'}
+        ${(aux.metal || aux.mill) && e.industry === "concrete_jbi" ? `<div style="margin-top:12px" class="panel">
+          <b>В файле найдены шаблоны других отраслей</b>
+          <p class="small muted">Откройте их как отдельные предприятия — проверка универсальности импорта.</p>
+          <div class="row">${aux.metal ? `<button class="btn" data-aux="metal_fabrication">Открыть: ${esc(aux.metal.name || "металлоцех")}</button>` : ""}
+          ${aux.mill ? `<button class="btn" data-aux="flour_mill">Открыть: ${esc(aux.mill.name || "мельница")}</button>` : ""}</div></div>` : ""}
+      </div>
+      <div class="panel">
+        <h2>Техпаспорт или счёт (PDF) → параметры узла</h2>
+        <p class="small muted">${S.ai.enabled ? "Claude читает PDF и сканы (OCR) и возвращает параметры по схеме." : "Офлайн-режим: текстовый слой PDF + правила. Для сканов задайте ANTHROPIC_API_KEY."}</p>
+        <div class="drop" id="drop-pdf"><b>Перетащите PDF</b> или <label class="btn">Выбрать PDF<input type="file" accept=".pdf" id="file-pdf" hidden></label></div>
+        <div id="passport-result" style="margin-top:10px"></div>
+      </div>
+    </div>
+    ${j.length ? `<div class="panel">
+      <div class="panel-head"><h2>Сменный журнал</h2><span class="small muted">${j.length} смен · ${j[0].date} — ${j[j.length - 1].date}</span></div>
+      <div class="grid g2"><div><h3>Доля брака по сменам, %</h3><div id="defect-chart" class="chart"></div></div>
+      <div><h3>Моточасы вибропресса</h3><div id="moto-chart" class="chart"></div></div></div>
+      <div style="max-height:320px;overflow:auto;margin-top:10px"><table class="small">
+        <tr><th>Дата</th><th>Смена</th><th class="r">План</th><th class="r">Факт</th><th class="r">Брак</th><th class="r">Доля</th><th class="r">ЭЭ осн.</th><th class="r">ЭЭ пропарка</th><th class="r">Прогрев, ч</th><th class="r">Моточасы</th><th>Замечания</th></tr>
+        ${j.map(r => `<tr><td>${r.date}</td><td>${esc(r.shift)}</td><td class="r">${fmt(r.plan)}</td><td class="r">${fmt(r.fact)}</td><td class="r">${fmt(r.defect, 1)}</td>
+          <td class="r ${r.defect / r.fact > 0.03 ? "delta-bad" : ""}">${pct(r.fact ? r.defect / r.fact : null)}</td><td class="r">${fmt(r.kwh_main)}</td><td class="r">${fmt(r.kwh_steam)}</td>
+          <td class="r">${fmt(r.idle_hours, 2)}</td><td class="r">${fmt(r.motohours)}</td><td>${esc(r.note || "")}</td></tr>`).join("")}
+      </table></div></div>` : ""}
+    ${aux.metal && e.industry === "metal_fabrication" ? auxTable(aux.metal.rows, ["date", "area", "equipment", "power_kw", "work_hours", "idle_hours", "output_t", "waste_kg", "reason"]) : ""}
+    ${aux.mill && e.industry === "flour_mill" ? auxTable(aux.mill.rows, ["date", "line", "grain_t", "flour_top_t", "flour_first_t", "bran_t", "kwh"]) : ""}`;
+  wireDrop("drop-xlsx", "file-xlsx", uploadData);
+  wireDrop("drop-pdf", "file-pdf", uploadPassport);
+  $$("[data-aux]").forEach(b => b.onclick = async () => {
+    try {
+      const r = await api("/api/enterprises", { method: "POST", json: { industry: b.dataset.aux, copy_aux_from: S.eid } });
+      S.enterprises = r.enterprises; S.eid = r.id; fillEntSelect(); S.tab = "dashboard"; await loadEnterprise();
+      toast("Создано отдельное предприятие из шаблона. Введите тариф и цены в профиле, чтобы считать потери в ₸.", "ok");
+    } catch (err) { toast(err.message, "err"); }
+  });
+  if (j.length) {
+    Charts.lineChart($("#defect-chart"), { labels: j.map(r => r.date.slice(5)), height: 200, yMin: 0,
+      series: [{ name: "брак, %", color: "#c0392b", values: j.map(r => r.fact ? r.defect / r.fact * 100 : null) }],
+      thresholds: [{ value: (e.economics.defect_norm || 0.02) * 100, color: "#2e8b57", label: "норма", legend: "норма РК" }] });
+    const press = e.nodes.find(n => n.kind === "press");
+    Charts.lineChart($("#moto-chart"), { labels: j.map(r => r.date.slice(5)), height: 200, yMin: 0,
+      series: [{ name: "моточасы", color: "#0f6e8c", values: j.map(r => r.motohours) }],
+      thresholds: press?.maintenance_interval ? [{ value: press.maintenance_interval, color: "#c0392b", label: `ТО ${press.maintenance_interval} мч`, legend: "интервал ТО" },
+        { value: press.maintenance_interval - 100, color: "#b7791f", label: "зона износа", legend: "последние 100 мч" }] : [] });
+  }
+}
+
+function auxTable(rows, cols) {
+  return `<div class="panel"><h2>Журнал</h2><table class="small"><tr>${cols.map(c => `<th>${c}</th>`).join("")}</tr>
+    ${rows.map(r => `<tr>${cols.map(c => `<td>${esc(typeof r[c] === "number" ? fmt(r[c], 2) : r[c] ?? "")}</td>`).join("")}</tr>`).join("")}</table></div>`;
+}
+
+function wireDrop(dropId, inputId, handler) {
+  const d = $("#" + dropId), inp = $("#" + inputId);
+  inp.onchange = () => inp.files[0] && handler(inp.files[0]);
+  d.ondragover = ev => { ev.preventDefault(); d.classList.add("over"); };
+  d.ondragleave = () => d.classList.remove("over");
+  d.ondrop = ev => { ev.preventDefault(); d.classList.remove("over"); ev.dataTransfer.files[0] && handler(ev.dataTransfer.files[0]); };
+}
+
+async function uploadData(file) {
+  const fd = new FormData(); fd.append("file", file);
+  $("#import-result").innerHTML = '<span class="spinner"></span> Разбираем файл…';
+  try {
+    const r = await api("/api/import", { method: "POST", body: fd });
+    S.ent = r.enterprise;
+    await refreshAnalysis();
+    renderData();
+    $("#import-result").innerHTML = `<table class="small"><tr><th>Лист</th><th>Распознан как</th><th>Что взято</th></tr>
+      ${r.sheets.map(s => `<tr><td>${esc(s.sheet)}</td><td>${s.kind ? `<span class="badge ok">${esc(s.title)}</span>` : '<span class="badge manual">пропущен</span>'}</td><td>${esc(s.summary || "")}</td></tr>`).join("")}</table>`;
+    toast(`Файл «${file.name}» загружен, двойник пересчитан.`, "ok");
+  } catch (err) { $("#import-result").innerHTML = ""; toast(err.message, "err"); }
+}
+
+const PF_LABELS = { model: "Модель", equipment_name: "Оборудование", manufacturer: "Производитель", node_hint: "Узел в паспорте",
+  power_kw: "Мощность, кВт", capacity_per_hour: "Производительность", capacity_unit: "Ед. производительности",
+  maintenance_interval_motohours: "Интервал ТО, мч", diagnostics_at_motohours: "Диагностика с, мч", max_temp_c: "Порог t°, °C",
+  max_vib_mm_s: "Порог вибрации, мм/с", cycle_hours: "Цикл, ч", cycle_kwh: "кВт·ч за цикл", energy_kwh_per_unit: "кВт·ч на ед.",
+  recommended_mode: "Рекомендуемый режим" };
+
+async function uploadPassport(file) {
+  const fd = new FormData(); fd.append("file", file);
+  const box = $("#passport-result");
+  box.innerHTML = `<span class="spinner"></span> ${S.ai.enabled ? "Claude читает документ…" : "Извлекаем параметры…"}`;
+  try {
+    const r = await api("/api/passport", { method: "POST", body: fd });
+    const f = r.fields;
+    const guess = S.ent.nodes.find(n => n.id === f.node_hint) || S.ent.nodes.find(n => f.equipment_name && n.name && f.equipment_name.toLowerCase().includes(n.name.split(" ")[0].toLowerCase()));
+    box.innerHTML = `<div class="row" style="justify-content:space-between"><b>${esc(file.name)}</b>
+        <span class="badge ${r.source === "claude" ? "ai-on" : "ai-off"}">${r.source === "claude" ? "извлечено Claude" : "офлайн-разбор"} · ${r.found} полей</span></div>
+      ${r.warning ? `<p class="small delta-bad">${esc(r.warning)}</p>` : ""}
+      <table class="small">${Object.entries(PF_LABELS).filter(([k]) => f[k] != null && f[k] !== "").map(([k, l]) => `<tr><td>${l}</td><td><b>${esc(f[k])}</b></td></tr>`).join("")}
+      ${(f.notes || []).length ? `<tr><td>Регламент</td><td>${f.notes.map(esc).join("<br>")}</td></tr>` : ""}</table>
+      <div class="row" style="margin-top:8px"><select id="pp-node">${S.ent.nodes.map(n => `<option value="${n.id}" ${guess && guess.id === n.id ? "selected" : ""}>${esc(n.name)}</option>`).join("")}</select>
+      <button class="btn primary" id="pp-apply">Применить к узлу</button></div>`;
+    $("#pp-apply").onclick = async () => {
+      try {
+        const res = await api("/api/passport/apply", { method: "POST", json: { node_id: $("#pp-node").value, patch: r.node_patch } });
+        S.ent = res.enterprise; await refreshAnalysis();
+        toast("Параметры паспорта применены к узлу, двойник пересчитан.", "ok");
+      } catch (err) { toast(err.message, "err"); }
+    };
+  } catch (err) { box.innerHTML = ""; toast(err.message, "err"); }
+}
+
+/* ============================== симулятор «Что если?» ============================== */
+const PRESETS = [
+  ["План двойника: ночной цикл, без прогрева, ТО пресса", p => ({ night_cycles: 1, idle_hours: 0, defect_pct: 2 })],
+  ["Сырьё дорожает на 20%", (p, b) => ({ raw_cost: Math.round(b.raw_cost * 1.2) })],
+  ["Большой заказ + 3-я смена", (p, b) => ({ shifts: 3, order_volume: Math.round(b.order_volume * 1.4) })],
+  ["Простои 2 ч/сут", () => ({ downtime_hours: 2 })],
+];
+
+async function renderWhatIf() {
+  const v = $("#view-whatif");
+  if (S.analysis?.aux_mode) { v.innerHTML = '<div class="panel">Симулятор работает для производственной линии с журналом выпуска (кейс ЖБИ). Для этой отрасли доступны дашборд и импорт.</div>'; return; }
+  v.innerHTML = '<div class="panel"><span class="spinner"></span> Загружаем модель…</div>';
+  try { S.sim = await api("/api/simulate", { method: "POST", json: { params: S.simParams } }); }
+  catch (e) { v.innerHTML = `<div class="panel">${esc(e.message)}</div>`; return; }
+  const sim = S.sim, u = sim.unit;
+  const order = ["raw_cost", "order_volume", "shifts", "downtime_hours", "defect_pct", "night_cycles", "idle_hours", "price"]
+    .filter(k => k !== "night_cycles" && k !== "idle_hours" || sim.has_steam);
+  v.innerHTML = `
+    <div class="grid" style="grid-template-columns:minmax(280px,360px) 1fr">
+      <div class="panel">
+        <div class="panel-head"><h2>Параметры</h2><button class="btn ghost" id="sim-reset">Сбросить</button></div>
+        <div class="row" style="margin-bottom:6px">${PRESETS.map((p, i) => `<button class="btn small" data-preset="${i}" style="font-size:12px">${p[0]}</button>`).join("")}</div>
+        ${order.map(k => {
+          const l = sim.labels[k], lim = sim.limits[k];
+          return `<div class="slider" data-k="${k}"><label>${l.label}</label><span class="val" id="sv-${k}"></span>
+            <input type="range" min="${lim[0]}" max="${lim[1]}" step="${l.step}" value="${sim.params[k]}" id="s-${k}">
+            <span class="base">база: ${fmt(sim.baseline_params[k], 2)} ${l.unit.replace("ед.", u)}</span></div>`;
+        }).join("")}
+      </div>
+      <div>
+        <div class="kpis" id="sim-kpis"></div>
+        <div class="grid g2">
+          <div class="panel"><h3>Структура затрат на 1 ${u}: база и сценарий</h3><div id="sim-cost" class="chart"></div></div>
+          <div class="panel"><h3>Прибыль в месяц, ₸</h3><div id="sim-profit" class="chart"></div></div>
+        </div>
+        <div class="panel"><h3>Точка безубыточности: выручка и затраты от объёма</h3><div id="sim-be" class="chart"></div>
+          <p class="small muted">Формулы те же, что в расчёте потерь: энергия по тарифным зонам, сырьё 100% теряется в браке, ФОТ пропорционален числу смен.</p></div>
+      </div>
+    </div>`;
+  let timer = null;
+  order.forEach(k => {
+    const inp = $(`#s-${k}`);
+    inp.oninput = () => {
+      S.simParams[k] = +inp.value;
+      updateSliderLabels();
+      clearTimeout(timer);
+      timer = setTimeout(runSim, 120);
+    };
+  });
+  $("#sim-reset").onclick = () => { S.simParams = {}; renderWhatIf(); };
+  $$("[data-preset]").forEach(b => b.onclick = () => {
+    const p = PRESETS[+b.dataset.preset][1](S.sim.params, S.sim.baseline_params);
+    S.simParams = { ...p };
+    renderWhatIf();
+  });
+  updateSliderLabels();
+  drawSim();
+}
+
+function updateSliderLabels() {
+  const sim = S.sim;
+  Object.keys(sim.labels).forEach(k => {
+    const inp = $(`#s-${k}`); if (!inp) return;
+    const l = sim.labels[k];
+    $(`#sv-${k}`).textContent = `${fmt(+inp.value, 2)} ${l.unit.replace("ед.", sim.unit)}`;
+    inp.closest(".slider").classList.toggle("changed", +inp.value !== +sim.baseline_params[k]);
+  });
+}
+
+async function runSim() {
+  try { S.sim = await api("/api/simulate", { method: "POST", json: { params: S.simParams } }); drawSim(); }
+  catch (e) { toast(e.message, "err"); }
+}
+
+function drawSim() {
+  const s = S.sim, b = s.baseline, c = s.scenario, u = s.unit;
+  const d = (x, y, inv = false, f = money) => {
+    const diff = y - x; if (Math.abs(diff) < 0.5) return '<span class="muted">без изменений</span>';
+    const good = inv ? diff < 0 : diff > 0;
+    return `<span class="${good ? "delta-good" : "delta-bad"}">${diff > 0 ? "+" : ""}${f(diff)}</span>`;
+  };
+  $("#sim-kpis").innerHTML = [
+    kpi("Прибыль в месяц", money(c.profit), `${d(b.profit, c.profit)} к базе`, "accent"),
+    kpi(`Себестоимость 1 ${u}`, money(c.cost_per_unit), `${d(b.cost_per_unit, c.cost_per_unit, true)} · база ${money(b.cost_per_unit)}`),
+    kpi("Маржа", `${fmt(c.margin_pct, 1)}%`, `база ${fmt(b.margin_pct, 1)}%`),
+    kpi("Точка безубыточности", c.break_even_units == null ? "не достигается" : `${fmt(c.break_even_units)} ${u}`, `база ${fmt(b.break_even_units)} ${u}`),
+    kpi("Выпуск в месяц", `${fmt(c.output)} ${u}`, c.unmet_order > 0 ? `<span class="delta-bad">не хватает мощности: ${fmt(c.unmet_order)} ${u}</span>` : `мощность ${fmt(c.capacity)} ${u}`),
+    kpi("Электроэнергия", money(c.energy), `${d(b.energy, c.energy, true)} · циклов пропарки ${c.steam_cycles_per_day}/сут`),
+  ].join("");
+  const per = (r, x) => r.output ? x / r.output : 0;
+  Charts.barChart($("#sim-cost"), { groups: ["База", "Сценарий"], stacked: true, height: 230, series: [
+    { name: "Сырьё", color: "#0f6e8c", values: [per(b, b.raw), per(c, c.raw)] },
+    { name: "Энергия", color: "#e07a1f", values: [per(b, b.energy), per(c, c.energy)] },
+    { name: "ФОТ", color: "#6b4fbb", values: [per(b, b.payroll), per(c, c.payroll)] },
+    { name: "Косвенные", color: "#9aa7b3", values: [per(b, b.indirect), per(c, c.indirect)] },
+  ] });
+  Charts.barChart($("#sim-profit"), { groups: ["Выручка", "Затраты", "Прибыль"], height: 230, series: [
+    { name: "База", color: "#9aa7b3", values: [b.revenue, b.total_cost, b.profit] },
+    { name: "Сценарий", color: "#0f6e8c", values: [c.revenue, c.total_cost, c.profit] },
+  ] });
+  const top = s.curve[s.curve.length - 1].volume || 1;
+  Charts.lineChart($("#sim-be"), { labels: s.curve.map(p => fmt(p.volume)), height: 240, yMin: 0, series: [
+    { name: "Выручка (годная продукция)", color: "#2e8b57", values: s.curve.map(p => p.revenue) },
+    { name: "Затраты", color: "#c0392b", values: s.curve.map(p => p.cost) },
+  ], points: c.break_even_units ? [{ xFrac: Math.min(1, c.break_even_units / top), y: c.fixed + c.break_even_units * c.variable_per_unit, label: `безубыточность ${fmt(c.break_even_units)} ${u}`, color: "#14202b" },
+    { xFrac: Math.min(1, c.output / top), y: c.revenue, label: "", color: "#0f6e8c" }] : [] });
+}
+
+/* ============================== Pro: Live-двойник ============================== */
+function stopLive() { if (S.liveTimer) { clearInterval(S.liveTimer); S.liveTimer = null; } }
+
+function renderLive() {
+  const v = $("#view-live");
+  const origin = location.origin.replace("//localhost", "//127.0.0.1");
+  v.innerHTML = `
+    <div id="live-banner" class="alarm-banner idle">Ожидание телеметрии — подключите датчик или запустите симуляцию.</div>
+    <div class="panel">
+      <div class="panel-head"><h2>Цепочка в реальном времени</h2><span class="small muted">первый пакет с датчика переводит узел из Manual Input в Live Stream</span></div>
+      <div id="live-chain"></div>
+      <div class="row" style="margin-top:8px">
+        <label class="field" style="flex-direction:row;align-items:center;gap:8px">Узел для датчика
+          <select id="live-node">${S.ent.nodes.map(n => `<option value="${n.id}" ${n.id === S.liveNode ? "selected" : ""}>${esc(n.name)}</option>`).join("")}</select></label>
+        <button class="btn primary big" id="live-start">▶ Симулировать подключение датчика (Pro-режим)</button>
+        <button class="btn" id="live-stop">■ Стоп</button>
+        <button class="btn danger" id="live-reset">Сбросить в Manual</button>
+      </div>
+    </div>
+    <div class="grid g2">
+      <div class="panel"><h2>Показатели датчика</h2><div id="live-tiles" class="metric-tiles"><p class="muted">Нет данных.</p></div>
+        <div class="grid g3" style="margin-top:12px">
+          <div><h3>Температура, °C</h3><div id="lc-temp" class="chart"></div></div>
+          <div><h3>Вибрация, мм/с</h3><div id="lc-vib" class="chart"></div></div>
+          <div><h3>Темп, ед./ч</h3><div id="lc-thr" class="chart"></div></div>
+        </div></div>
+      <div class="panel"><h2>Журнал событий</h2><div id="live-events" class="events"><p class="muted">Событий пока нет.</p></div></div>
+    </div>
+    <div class="grid g2">
+      <div class="panel"><h2>Подключить реальный поток</h2>
+        <p class="small">Webhook двойника (REST, JSON):</p><div class="code">POST ${origin}/webhook</div>
+        <p class="small">Эмулятор организаторов (из папки Breakthrough):</p>
+        <div class="code">python tools/iot_emulator.py --url ${origin}/webhook --interval 2</div>
+        <p class="small muted">enterprise_id в пакете: <b id="live-slug"></b>. Если такого предприятия нет — поток идёт в последнее изменённое.</p></div>
+      <div class="panel"><h2>Коннекторы Pro (архитектурный задел)</h2>
+        <div class="grid g3">
+          <div class="connector"><b>IoT-датчики</b><div class="small">REST webhook — <span class="badge ok">работает</span><br>MQTT / АСКУЭ — через шлюз в webhook</div></div>
+          <div class="connector"><b>Камеры RTSP</b><div class="small">CV: подсчёт продукции, СИЗ, простои — <span class="badge manual">в плане</span><br>события приходят тем же JSON</div></div>
+          <div class="connector"><b>1С / ERP</b><div class="small">выгрузка выпуска и затрат — <span class="badge manual">в плане</span><br>сейчас: импорт Excel/CSV</div></div>
+        </div></div>
+    </div>`;
+  $("#live-node").onchange = e => { S.liveNode = e.target.value; pollLive(); };
+  $("#live-start").onclick = async () => {
+    try { await api("/api/live/simulate", { method: "POST", json: { action: "start", node_id: $("#live-node").value, interval: 2, anomaly_after: 3 } }); toast("Датчик подключён: 2 штатных пакета, затем авария.", "ok"); pollLive(); }
+    catch (e) { toast(e.message, "err"); }
+  };
+  $("#live-stop").onclick = async () => { await api("/api/live/simulate", { method: "POST", json: { action: "stop" } }); pollLive(); };
+  $("#live-reset").onclick = async () => {
+    await api("/api/live/simulate", { method: "POST", json: { action: "reset" } });
+    const r = await api("/api/enterprise"); S.ent = r.enterprise; renderLive();
+  };
+  pollLive();
+  S.liveTimer = setInterval(pollLive, 1500);
+}
+
+async function pollLive() {
+  if (S.tab !== "live") return stopLive();
+  let st;
+  try { st = await api("/api/live"); } catch { return; }
+  $("#live-slug").textContent = st.slug;
+  const nodes = (S.analysis?.nodes || S.ent.nodes).map(n => ({ ...n, mode: st.modes[n.id] || n.mode }));
+  $("#live-chain").innerHTML = chainHTML(nodes, { live: st.nodes, modes: st.modes });
+  const nodeId = S.liveNode;
+  const ns = st.nodes[nodeId];
+  const crit = Object.entries(st.nodes).filter(([, x]) => x.status === "critical");
+  const banner = $("#live-banner");
+  if (crit.length) {
+    banner.className = "alarm-banner";
+    banner.innerHTML = `⚠ АВАРИЯ: ${crit.map(([id, x]) => x.alarms.filter(a => a.severity === "critical").map(a => esc(a.message)).join(" · ")).join(" | ")}`;
+  } else if (Object.keys(st.nodes).length) {
+    banner.className = "alarm-banner ok";
+    banner.textContent = `Live Stream: все подключённые узлы в норме${st.emulator_running ? " · идёт симуляция потока" : ""}.`;
+  } else {
+    banner.className = "alarm-banner idle";
+    banner.textContent = st.emulator_running ? "Подключаем датчик…" : "Ожидание телеметрии — подключите датчик или запустите симуляцию.";
+  }
+  if (ns) {
+    const bad = new Set(ns.alarms.map(a => a.metric));
+    $("#live-tiles").innerHTML = Object.entries(ns.metrics).map(([k, val]) => {
+      const l = st.labels[k] || { label: k, unit: "" };
+      const unit = l.unit.replace("ед.", S.ent.product_unit || "ед.");
+      return `<div class="mtile ${bad.has(k) ? "bad" : ""}"><div class="small muted">${l.label}</div><div class="mv">${fmt(val, 2)} <span class="small">${unit}</span></div></div>`;
+    }).join("");
+  }
+  const tel = st.telemetry.filter(t => t.node_id === nodeId);
+  const node = S.ent.nodes.find(n => n.id === nodeId) || {};
+  const th = node.thresholds || {};
+  const labels = tel.map(t => (t.ts || "").slice(11, 19));
+  const series = (key, color) => [{ name: key, color, values: tel.map(t => t.metrics[key]) }];
+  if (tel.length) {
+    Charts.lineChart($("#lc-temp"), { labels, height: 170, yMin: 0, series: series("temperature_c", "#e07a1f"), thresholds: th.max_temp_c ? [{ value: +th.max_temp_c, label: `> ${th.max_temp_c}` }] : [] });
+    Charts.lineChart($("#lc-vib"), { labels, height: 170, yMin: 0, series: series("vibration_mm_s", "#6b4fbb"), thresholds: th.max_vib_mm_s ? [{ value: +th.max_vib_mm_s, label: `> ${th.max_vib_mm_s}` }] : [] });
+    Charts.lineChart($("#lc-thr"), { labels, height: 170, yMin: 0, series: series("throughput_per_hour", "#0f6e8c"), thresholds: th.min_throughput ? [{ value: +th.min_throughput, label: `< ${th.min_throughput}` }] : [] });
+  }
+  $("#live-events").innerHTML = st.events.length ? st.events.map(e => `<div><span class="badge ${e.level === "critical" ? "critical" : e.level === "warning" ? "warning" : e.level === "ok" ? "ok" : "info"}">${new Date(e.t * 1000).toLocaleTimeString("ru-RU")}</span> ${esc(e.text)}</div>`).join("") : '<p class="muted">Событий пока нет.</p>';
+}
+
+/* ============================== старт ============================== */
+document.addEventListener("DOMContentLoaded", () => {
+  $("#btn-demo").onclick = demoLogin;
+  $("#tab-login").onclick = () => setAuthMode("login");
+  $("#tab-register").onclick = () => setAuthMode("register");
+  $("#auth-form").onsubmit = onAuth;
+  $("#btn-logout").onclick = async () => { await api("/api/logout", { method: "POST" }); S.eid = null; showLogin(); };
+  $("#btn-new-ent").onclick = () => setTab("new");
+  $("#ent-select").onchange = async e => { S.eid = +e.target.value; S.tab = "dashboard"; await loadEnterprise(); };
+  $$("#tabs button").forEach(b => b.onclick = async () => {
+    if (b.dataset.tab === "dashboard" || b.dataset.tab === "live") await refreshAnalysis().catch(() => {});
+    setTab(b.dataset.tab);
+  });
+  setAuthMode("login");
+  boot().catch(e => { toast(e.message, "err"); showLogin(); });
+});
