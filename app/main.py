@@ -24,6 +24,14 @@ from .live import detector
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "static"
 MAX_UPLOAD = 15 * 1024 * 1024
+DATA = ROOT / "data"
+# Файлы-примеры, которые можно скачать или разобрать в один клик (белый список, без путей от пользователя).
+SAMPLES = {
+    "datapack": (DATA / "QazTwin_Lite_DataPack.xlsx", "Дата-пак организаторов (5 листов)"),
+    "passport_press": (DATA / "samples" / "Passport_1_Vibropress_VP120.pdf", "Паспорт вибропресса VP-120KZ"),
+    "passport_steam": (DATA / "samples" / "Passport_2_SteamChamber_KP60.pdf", "Паспорт камеры КП-60"),
+    "bill": (DATA / "samples" / "Sample_Electricity_Bill.pdf", "Счёт за электроэнергию (образец)"),
+}
 COOKIE = "qt_session"
 
 app = FastAPI(title="QazTwin Lite", version="1.0")
@@ -310,16 +318,46 @@ async def _read_upload(file: UploadFile) -> bytes:
     return content
 
 
+def _sample(name: str) -> tuple[Path, str]:
+    if name not in SAMPLES or not SAMPLES[name][0].exists():
+        raise ApiError(404, "Такого примера нет.")
+    return SAMPLES[name]
+
+
+@app.get("/api/samples")
+async def samples():
+    return [{"id": k, "title": t, "file": f.name, "url": f"/samples/{k}"} for k, (f, t) in SAMPLES.items() if f.exists()]
+
+
+@app.get("/samples/{name}")
+async def sample_file(name: str):
+    path, _ = _sample(name)
+    return FileResponse(path, filename=path.name)
+
+
 @app.post("/api/import")
 async def import_data(request: Request, file: UploadFile = File(...), eid: int | None = Query(None)):
     ent = current_enterprise(request, eid)
     uid = current_user(request)
-    content = await _read_upload(file)
+    return _import_bytes(ent, uid, file.filename or "file", await _read_upload(file))
+
+
+@app.post("/api/import/sample")
+async def import_sample(request: Request, body: dict, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    uid = current_user(request)
+    path, _ = _sample(str(body.get("name") or "datapack"))
+    if path.suffix not in (".xlsx", ".csv"):
+        raise ApiError(400, "Это не таблица — используйте разбор документов.")
+    return _import_bytes(ent, uid, path.name, path.read_bytes())
+
+
+def _import_bytes(ent: dict, uid: int, filename: str, content: bytes) -> dict:
     try:
-        res = import_file(file.filename or "file", content)
+        res = import_file(filename, content)
     except ImportErrorRu as exc:
         raise ApiError(400, str(exc)) from exc
-    merged = merge_import(ent, res, file.filename or "file")
+    merged = merge_import(ent, res, filename)
     try:
         validate_enterprise(copy.deepcopy(merged))
     except ApiError as exc:
@@ -332,9 +370,24 @@ async def import_data(request: Request, file: UploadFile = File(...), eid: int |
 async def passport(request: Request, file: UploadFile = File(...), eid: int | None = Query(None)):
     """PDF техпаспорта или счёта за электроэнергию. Тип документа определяется автоматически."""
     uid = current_user(request)
-    content = await _read_upload(file)
+    return _parse_document(uid, eid, await _read_upload(file), file.filename or "")
+
+
+@app.post("/api/passport/sample")
+async def passport_sample(request: Request, body: dict, eid: int | None = Query(None)):
+    """Разбор файла-примера из data/samples в один клик (без поиска файла на диске)."""
+    uid = current_user(request)
+    path, _ = _sample(str(body.get("name") or ""))
+    if path.suffix != ".pdf":
+        raise ApiError(400, "Это не PDF — используйте импорт таблиц.")
+    res = _parse_document(uid, eid, path.read_bytes(), path.name)
+    res["filename"] = path.name
+    return res
+
+
+def _parse_document(uid: int, eid: int | None, content: bytes, filename: str) -> dict:
     try:
-        res = extract.extract_passport(content, file.filename or "")
+        res = extract.extract_passport(content, filename)
     except ValueError as exc:
         raise ApiError(400, str(exc)) from exc
     res["node_patch"] = extract.fields_to_node_patch(res["fields"])

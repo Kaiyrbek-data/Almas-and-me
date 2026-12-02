@@ -114,7 +114,7 @@ async function loadEnterprise() {
   S.ent = r.enterprise;
   S.templates = r.templates;
   S.industries = r.industries;
-  S.sim = null; S.simParams = {};
+  S.sim = null; S.simParams = {}; S.dirty = false;
   try {
     await refreshAnalysis();
     setTab(S.tab);
@@ -132,7 +132,13 @@ async function refreshAnalysis() {
 function setTab(tab) {
   if (tab === "new") { stopLive(); return renderNewEnterprise(); }
   if (!S.analysis && !["data", "chain"].includes(tab)) tab = "chain";
+  if (S.tab === "chain" && tab !== "chain" && S.dirty && !confirm("В профиле есть несохранённые изменения. Уйти без сохранения?")) {
+    $$("#tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === "chain"));
+    return;
+  }
+  S.dirty = false;
   S.tab = tab;
+  try { history.replaceState(null, "", "#" + tab); } catch { /* file:// */ }
   $$("#tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".view").forEach(v => v.classList.add("hidden"));
   const v = $(`#view-${tab}`);
@@ -213,9 +219,60 @@ function chainHTML(nodes, opts = {}) {
   return `<div class="chain">${parts.join("")}</div>`;
 }
 
+/* ============================== подсказка «Проверка за 5 минут» ============================== */
+const GUIDE_KEY = "qt_guide_hidden";
+const guideHidden = () => { try { return localStorage.getItem(GUIDE_KEY) === "1"; } catch { return false; } };
+const setGuideHidden = v => { try { v ? localStorage.setItem(GUIDE_KEY, "1") : localStorage.removeItem(GUIDE_KEY); } catch { /* приватный режим */ } };
+const emulatorCmd = () => `python tools/iot_emulator.py --url ${location.origin.replace("//localhost", "//127.0.0.1")}/webhook --interval 2`;
+
+function guideHTML(a) {
+  if (guideHidden() || a.aux_mode) return "";
+  return `<div class="panel guide no-print">
+    <div class="panel-head"><h2>Проверка за 5 минут</h2><button class="btn ghost" id="guide-hide">Скрыть подсказку</button></div>
+    <ol class="guide-steps">
+      <li><b>Потери в тенге двойник нашёл сам.</b> Три узких места с формулами и сверка с листом 5. <button class="btn small" data-go="findings">Показать</button></li>
+      <li><b>ИИ читает документы.</b> Паспорт станка → параметры узла, счёт за ЭЭ → тарифы и сверка. <button class="btn small" data-go="doc:passport_press">Разобрать паспорт</button> <button class="btn small" data-go="doc:bill">Сверить счёт</button></li>
+      <li><b>«Что если?»</b> План двойника: ночной цикл, без прогрева, брак 2%. <button class="btn small" data-go="sim">Применить план</button></li>
+      <li><b>Pro-режим.</b> Датчик или камера — авария ловится в реальном времени. <button class="btn small" data-go="live:sensor">Подключить датчик</button> <button class="btn small" data-go="live:camera">Камера CV</button></li>
+      <li><b>Эмулятор организаторов</b> во втором терминале: <code>${esc(emulatorCmd())}</code> <button class="btn small" data-go="copy">Копировать</button></li>
+    </ol></div>`;
+}
+
+function wireGuide() {
+  const hide = $("#guide-hide");
+  if (hide) hide.onclick = () => { setGuideHidden(true); $(".guide")?.remove(); toast("Подсказку можно вернуть кнопкой «Как проверить?» вверху.", "ok"); };
+  $$("[data-go]").forEach(b => b.onclick = async () => {
+    const [what, arg] = b.dataset.go.split(":");
+    if (what === "findings") return $("#findings-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (what === "doc") { setTab("data"); return parseSample(arg); }
+    if (what === "sim") { S.simParams = { night_cycles: 1, idle_hours: 0, defect_pct: 2 }; return setTab("whatif"); }
+    if (what === "live") { setTab("live"); return $(arg === "camera" ? "#live-cam" : "#live-start")?.click(); }
+    if (what === "copy") {
+      try { await navigator.clipboard.writeText(emulatorCmd()); toast("Команда скопирована.", "ok"); }
+      catch { toast(emulatorCmd()); }
+    }
+  });
+}
+
 /* ============================== дашборд ============================== */
+const KPI_HINTS = [
+  ["Измеримые потери", "Сумма узких мест в ₸/мес по строгим формулам (как лист 5 дата-пака). Риск аварии — справочно, в итог не входит."],
+  ["OEE", "OEE = доступность × производительность × качество. Производительность — факт к паспортной мощности пресса, качество — доля годной продукции."],
+  ["Брак", "Брак ÷ фактический выпуск по сменному журналу. Норма — из профиля или benchmarks_kz.json."],
+  ["Энергоёмкость", "Все кВт·ч за месяц (журнал + паспорта × график) ÷ выпуск. Ориентир — benchmarks_kz.json."],
+  ["Себестоимость", "(Сырьё + электроэнергия по тарифным зонам + ФОТ + косвенные) ÷ выпуск."],
+  ["Моточасы", "Накопленные моточасы из журнала и интервал ТО из паспорта. Дата ТО — по графику смен после конца журнала."],
+  ["Прибыль", "Выручка от годной продукции минус все затраты за месяц."],
+  ["Маржа", "Прибыль ÷ выручка."],
+  ["Точка безубыточности", "Постоянные затраты ÷ (цена × (1 − брак) − переменные затраты на единицу)."],
+  ["Выпуск в месяц", "Меньшее из объёма заказа и мощности линии с учётом смен, простоев и камеры пропаривания."],
+  ["Электроэнергия", "Стоимость ЭЭ по дневной и ночной зонам с учётом расписания циклов пропарки."],
+];
+
 function kpi(label, value, sub = "", cls = "") {
-  return `<div class="kpi ${cls}"><div class="k-label">${label}</div><div class="k-value">${value}</div><div class="k-sub">${sub}</div></div>`;
+  const hint = (KPI_HINTS.find(([prefix]) => label.startsWith(prefix)) || [])[1];
+  return `<div class="kpi ${cls}"${hint ? ` title="${esc(hint)}"` : ""}><div class="k-label">${label}${hint ? ' <span class="hint" aria-hidden="true">ⓘ</span>' : ""}</div>
+    <div class="k-value">${value}</div><div class="k-sub">${sub}</div></div>`;
 }
 
 function renderDashboard() {
@@ -250,7 +307,7 @@ function renderDashboard() {
       <td class="r num">${benchVal(b.benchmark, b.unit)}</td><td><span class="badge ${esc(b.status)}">${SEV[b.status] || esc(b.status)}</span></td>
       <td class="small muted">${esc(b.comment)}</td></tr>`).join("");
   const anomalies = a.anomalies || [];
-  v.innerHTML = `
+  v.innerHTML = `${guideHTML(a)}
     <div class="panel">
       <div class="print-only small muted">Отчёт цифрового двойника QazTwin Lite · ${new Date().toLocaleDateString("ru-RU")}</div>
       <div class="panel-head"><h2>${esc(a.enterprise.name)}</h2>
@@ -260,7 +317,7 @@ function renderDashboard() {
     </div>
     <div class="kpis">${kpis}</div>
     <div class="grid g2">
-      <div class="panel">
+      <div class="panel" id="findings-panel">
         <div class="panel-head"><h2>Узкие места и потери</h2><span class="small muted">строгие формулы, без LLM</span></div>
         ${a.findings.length ? a.findings.map(findingHTML).join("") : '<p class="muted">Существенных отклонений не найдено.</p>'}
         ${totalIn.length ? `<div class="total-line"><span>Итого измеримые потери в месяц</span><span class="v num">${money(a.total_loss)}</span></div>` : ""}
@@ -323,6 +380,7 @@ function renderDashboard() {
       series: [{ name: "₸ в месяц", color: "#0f6e8c", values: ue.energy_by_node.map(e => e.cost) }] });
   }
   const pb = $("#btn-print"); if (pb) pb.onclick = () => window.print();
+  wireGuide();
   loadAdvice();
 }
 
@@ -391,8 +449,11 @@ function renderChain() {
     <div class="row" style="position:sticky;bottom:10px"><button class="btn primary big" id="save-ent">Сохранить и пересчитать двойник</button>
       <span class="small muted">Ошибки ввода подсвечиваются сообщением — данные не сохранятся, пока их не исправить.</span></div>`;
   S.editNodes = JSON.parse(JSON.stringify(e.nodes));
+  S.dirty = false;
+  v.oninput = () => { S.dirty = true; };
   drawNodeEditor();
   $("#add-node").onclick = () => {
+    S.dirty = true;
     S.editNodes.push({ id: "", name: `Этап ${S.editNodes.length + 1}`, kind: "generic", power_kw: 0, mode: "manual", thresholds: {} });
     drawNodeEditor();
   };
@@ -442,7 +503,12 @@ function drawNodeEditor() {
         } catch (e) { toast(e.message, "err"); }
         return;
       }
-      if (act === "del") { if (arr.length <= 1) return toast("В цепочке должен остаться хотя бы один этап.", "err"); arr.splice(i, 1); }
+      if (act === "del") {
+        if (arr.length <= 1) return toast("В цепочке должен остаться хотя бы один этап.", "err");
+        if (!confirm(`Удалить этап «${arr[i].name}»? Изменение вступит в силу после «Сохранить».`)) return;
+        arr.splice(i, 1);
+      }
+      S.dirty = true;
       if (act === "up") [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
       if (act === "down") [arr[i + 1], arr[i]] = [arr[i], arr[i + 1]];
       drawNodeEditor();
@@ -463,7 +529,7 @@ async function saveEnterprise() {
   $$("[data-sec]").forEach(inp => { body[inp.dataset.sec][inp.dataset.key] = inp.value === "" ? null : inp.value; });
   try {
     const r = await api("/api/enterprise", { method: "PUT", json: body });
-    S.ent = r.enterprise;
+    S.ent = r.enterprise; S.dirty = false;
     const me = await api("/api/me"); S.enterprises = me.enterprises; fillEntSelect();
     await refreshAnalysis();
     toast("Сохранено. Двойник пересчитан.", "ok");
@@ -482,7 +548,10 @@ function renderData() {
         <h2>Импорт Excel / CSV</h2>
         <p class="small muted">Дата-пак целиком или отдельные листы: параметры, сменный журнал, журналы металлоцеха и мельницы, эталон потерь.
           Тип листа определяется по заголовкам; доля брака пересчитывается из колонок «Брак» и «Выпуск факт».</p>
-        <div class="drop" id="drop-xlsx"><b>Перетащите файл сюда</b> или <label class="btn">Выбрать .xlsx / .csv<input type="file" accept=".xlsx,.csv" id="file-xlsx" hidden></label></div>
+        <div class="drop" id="drop-xlsx"><b>Перетащите файл сюда</b> или <button type="button" class="btn" data-pick="file-xlsx">Выбрать .xlsx / .csv</button><input type="file" accept=".xlsx,.csv" id="file-xlsx" hidden></div>
+        <div class="samples"><span class="small muted">Нет файла под рукой?</span>
+          <button type="button" class="btn small" data-sample-import="datapack">Загрузить дата-пак организаторов</button>
+          <a class="small" href="/samples/datapack" download>скачать .xlsx</a></div>
         <div id="import-result" style="margin-top:10px"></div>
         <h3 style="margin-top:14px">Загруженные источники</h3>
         ${(e.sources || []).length ? `<table class="small">${e.sources.slice(-6).reverse().map(s => `<tr><td>${esc(s.file)}</td><td>${s.sheets.map(x => esc(x.title)).join(", ")}</td></tr>`).join("")}</table>` : '<p class="muted small">Пока ничего — заполните профиль вручную или загрузите файл.</p>'}
@@ -495,8 +564,12 @@ function renderData() {
       <div class="panel">
         <h2>Техпаспорт или счёт за ЭЭ (PDF) → узел или тарифы</h2>
         <p class="small muted">${S.ai.enabled ? "Claude читает PDF и сканы (OCR) и возвращает параметры по схеме." : "Офлайн-режим: текстовый слой PDF + правила. Для сканов задайте ANTHROPIC_API_KEY."}</p>
-        <div class="drop" id="drop-pdf"><b>Перетащите PDF</b> или <label class="btn">Выбрать PDF<input type="file" accept=".pdf" id="file-pdf" hidden></label></div>
-        <p class="small muted">Примеры: <code>data/samples/Passport_1_Vibropress_VP120.pdf</code>, <code>Passport_2_SteamChamber_KP60.pdf</code>, <code>Sample_Electricity_Bill.pdf</code>.</p>
+        <div class="drop" id="drop-pdf"><b>Перетащите PDF</b> или <button type="button" class="btn" data-pick="file-pdf">Выбрать PDF</button><input type="file" accept=".pdf" id="file-pdf" hidden></div>
+        <div class="samples"><span class="small muted">Попробуйте на примере:</span>
+          <button type="button" class="btn small" data-sample-doc="passport_press">Паспорт вибропресса</button>
+          <button type="button" class="btn small" data-sample-doc="passport_steam">Паспорт камеры</button>
+          <button type="button" class="btn small" data-sample-doc="bill">Счёт за ЭЭ</button>
+          <span class="small muted">скачать: <a href="/samples/passport_press" download>VP-120</a> · <a href="/samples/passport_steam" download>КП-60</a> · <a href="/samples/bill" download>счёт</a></span></div>
         <div id="passport-result" style="margin-top:10px"></div>
       </div>
     </div>
@@ -514,6 +587,8 @@ function renderData() {
     ${aux.mill && e.industry === "flour_mill" ? auxTable(aux.mill.rows, ["date", "line", "grain_t", "flour_top_t", "flour_first_t", "bran_t", "kwh"]) : ""}`;
   wireDrop("drop-xlsx", "file-xlsx", uploadData);
   wireDrop("drop-pdf", "file-pdf", uploadPassport);
+  $$("[data-sample-doc]").forEach(b => b.onclick = () => parseSample(b.dataset.sampleDoc));
+  $$("[data-sample-import]").forEach(b => b.onclick = () => importSample(b.dataset.sampleImport));
   $$("[data-aux]").forEach(b => b.onclick = async () => {
     try {
       const r = await api("/api/enterprises", { method: "POST", json: { industry: b.dataset.aux, copy_aux_from: S.eid } });
@@ -540,7 +615,8 @@ function auxTable(rows, cols) {
 
 function wireDrop(dropId, inputId, handler) {
   const d = $("#" + dropId), inp = $("#" + inputId);
-  inp.onchange = () => inp.files[0] && handler(inp.files[0]);
+  inp.onchange = () => { if (inp.files[0]) handler(inp.files[0]); inp.value = ""; };
+  $$(`[data-pick="${inputId}"]`).forEach(b => b.onclick = () => inp.click());
   d.ondragover = ev => { ev.preventDefault(); d.classList.add("over"); };
   d.ondragleave = () => d.classList.remove("over");
   d.ondrop = ev => { ev.preventDefault(); d.classList.remove("over"); ev.dataTransfer.files[0] && handler(ev.dataTransfer.files[0]); };
@@ -549,15 +625,25 @@ function wireDrop(dropId, inputId, handler) {
 async function uploadData(file) {
   const fd = new FormData(); fd.append("file", file);
   $("#import-result").innerHTML = '<span class="spinner"></span> Разбираем файл…';
-  try {
-    const r = await api("/api/import", { method: "POST", body: fd });
-    S.ent = r.enterprise;
-    await refreshAnalysis();
-    renderData();
-    $("#import-result").innerHTML = `<table class="small"><tr><th>Лист</th><th>Распознан как</th><th>Что взято</th></tr>
-      ${r.sheets.map(s => `<tr><td>${esc(s.sheet)}</td><td>${s.kind ? `<span class="badge ok">${esc(s.title)}</span>` : '<span class="badge manual">пропущен</span>'}</td><td>${esc(s.summary || "")}</td></tr>`).join("")}</table>`;
-    toast(`Файл «${file.name}» загружен, двойник пересчитан.`, "ok");
-  } catch (err) { $("#import-result").innerHTML = ""; toast(err.message, "err"); }
+  try { showImport(await api("/api/import", { method: "POST", body: fd }), file.name); }
+  catch (err) { $("#import-result").innerHTML = ""; toast(err.message, "err"); }
+}
+
+async function importSample(name) {
+  $("#import-result").innerHTML = '<span class="spinner"></span> Загружаем пример…';
+  try { showImport(await api("/api/import/sample", { method: "POST", json: { name } }), "дата-пак организаторов"); }
+  catch (err) { $("#import-result").innerHTML = ""; toast(err.message, "err"); }
+}
+
+async function showImport(r, label) {
+  S.ent = r.enterprise;
+  await refreshAnalysis().catch(e => toast(e.message, "err"));
+  renderData();
+  $("#import-result").innerHTML = `<table class="small"><tr><th>Лист</th><th>Распознан как</th><th>Что взято</th></tr>
+    ${r.sheets.map(s => `<tr><td>${esc(s.sheet)}</td><td>${s.kind ? `<span class="badge ok">${esc(s.title)}</span>` : '<span class="badge manual">пропущен</span>'}</td><td>${esc(s.summary || "")}</td></tr>`).join("")}</table>
+    <div class="row" style="margin-top:6px"><button class="btn primary small" id="go-dash">Открыть дашборд</button></div>`;
+  $("#go-dash").onclick = () => setTab("dashboard");
+  toast(`«${label}» загружен, двойник пересчитан.`, "ok");
 }
 
 const PF_LABELS = { model: "Модель", equipment_name: "Оборудование", manufacturer: "Производитель", node_hint: "Узел в паспорте",
@@ -568,10 +654,21 @@ const PF_LABELS = { model: "Модель", equipment_name: "Оборудован
 
 async function uploadPassport(file) {
   const fd = new FormData(); fd.append("file", file);
+  await readDocument(() => api("/api/passport", { method: "POST", body: fd }), file);
+}
+
+async function parseSample(name) {
+  await readDocument(() => api("/api/passport/sample", { method: "POST", json: { name } }), null);
+}
+
+async function readDocument(request, file) {
   const box = $("#passport-result");
+  if (!box) return;
+  box.scrollIntoView({ behavior: "smooth", block: "center" });
   box.innerHTML = `<span class="spinner"></span> ${S.ai.enabled ? "Claude читает документ…" : "Извлекаем параметры…"}`;
   try {
-    const r = await api("/api/passport", { method: "POST", body: fd });
+    const r = await request();
+    file = file || { name: r.filename || "документ.pdf" };
     if (r.doc_type === "utility_bill") return showBill(file, r, box);
     if (r.doc_type === "other") { box.innerHTML = '<p class="small">Документ не похож на техпаспорт или счёт за электроэнергию.</p>'; return; }
     const f = r.fields;
@@ -643,7 +740,7 @@ async function renderWhatIf() {
         <div class="row" style="margin-bottom:6px">${PRESETS.map((p, i) => `<button class="btn small" data-preset="${i}" style="font-size:12px">${p[0]}</button>`).join("")}</div>
         ${order.map(k => {
           const l = sim.labels[k], lim = sim.limits[k];
-          return `<div class="slider" data-k="${k}"><label>${l.label}</label><span class="val" id="sv-${k}"></span>
+          return `<div class="slider" data-k="${k}"><label for="s-${k}">${l.label}</label><span class="val" id="sv-${k}"></span>
             <input type="range" min="${lim[0]}" max="${lim[1]}" step="${l.step}" value="${sim.params[k]}" id="s-${k}">
             <span class="base">база: ${fmt(sim.baseline_params[k], 2)} ${l.unit.replace("ед.", u)}</span></div>`;
         }).join("")}
@@ -794,6 +891,7 @@ function renderLive() {
     catch (e) { toast(e.message, "err"); }
   };
   $("#live-reset").onclick = async () => {
+    if (!confirm("Перевести все узлы в Manual и очистить телеметрию и журнал событий?")) return;
     try {
       await api("/api/live/simulate", { method: "POST", json: { action: "reset" } });
       const r = await api("/api/enterprise"); S.ent = r.enterprise; renderLive();
@@ -855,8 +953,22 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#tab-register").onclick = () => setAuthMode("register");
   $("#auth-form").onsubmit = onAuth;
   $("#btn-logout").onclick = async () => { await api("/api/logout", { method: "POST" }); S.eid = null; showLogin(); };
-  $("#btn-new-ent").onclick = () => setTab("new");
+  $("#btn-new-ent").onclick = () => { if (leaveDirty()) { S.dirty = false; setTab("new"); } };
+  $("#btn-guide").onclick = () => { setGuideHidden(false); setTab("dashboard"); window.scrollTo({ top: 0, behavior: "smooth" }); };
+  const TABS = ["dashboard", "chain", "data", "whatif", "live"];
+  const fromUrl = location.hash.slice(1);
+  if (TABS.includes(fromUrl)) S.tab = fromUrl;
+  window.addEventListener("hashchange", async () => {
+    const h = location.hash.slice(1);
+    if (!S.user || !TABS.includes(h) || h === S.tab) return;
+    if (h === "dashboard" || h === "live") await refreshAnalysis().catch(() => {});
+    setTab(h);
+  });
+  const leaveDirty = () => !(S.tab === "chain" && S.dirty) || confirm("В профиле есть несохранённые изменения. Продолжить без сохранения?");
+  window.addEventListener("beforeunload", e => { if (S.tab === "chain" && S.dirty) { e.preventDefault(); e.returnValue = ""; } });
   $("#ent-select").onchange = async e => {
+    if (!leaveDirty()) { e.target.value = S.eid; return; }
+    S.dirty = false;
     S.eid = +e.target.value; S.tab = "dashboard";
     try { await loadEnterprise(); } catch (err) { toast(err.message, "err"); }
   };

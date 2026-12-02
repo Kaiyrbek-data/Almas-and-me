@@ -170,3 +170,14 @@ code { font-size: 11px; background: #eef2f5; padding: 1px 4px; border-radius: 4p
   .panel, .kpi { box-shadow: none; break-inside: avoid; }
   .chain { overflow: visible; flex-wrap: wrap; }
 }
+
+/* подсказка «Проверка за 5 минут», примеры файлов */
+.guide { border-left: 4px solid var(--brand); background: linear-gradient(90deg, var(--brand-soft), #fff 60%); }
+.guide-steps { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
+.guide-steps li { line-height: 1.55; }
+.guide-steps code { white-space: normal; word-break: break-all; }
+.samples { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; }
+.btn.small { padding: 4px 9px; font-size: 12px; }
+.hint { color: var(--muted); font-weight: 400; cursor: help; }
+.kpi.accent .hint { color: #b8dbe6; }
+.btn:focus-visible, .tabs button:focus-visible, a:focus-visible { outline: 2px solid #9fd3e3; outline-offset: 2px; }

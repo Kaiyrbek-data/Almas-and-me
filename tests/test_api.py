@@ -222,3 +222,18 @@ def test_plan_effect_and_maintenance_date():
     assert rows["Энергоёмкость, кВт·ч/м²"]["after"] == pytest.approx(1.2034, abs=1e-3)
     assert a["wear"]["due_date"] == "2026-11-02" and a["wear"]["due_shift"] == 2
     assert a["wear"]["free_days"] == ["2026-10-31", "2026-11-01"]
+
+
+def test_one_click_samples():
+    client.post("/api/demo-login")
+    listed = {s["id"] for s in client.get("/api/samples").json()}
+    assert listed == {"datapack", "passport_press", "passport_steam", "bill"}
+    assert client.get("/samples/bill").status_code == 200
+    assert client.get("/samples/../app/main.py").status_code == 404
+    assert client.get("/samples/unknown").status_code == 404
+    r = client.post("/api/passport/sample", json={"name": "passport_press"}).json()
+    assert r["doc_type"] == "equipment_passport" and r["fields"]["power_kw"] == 30 and r["filename"].endswith(".pdf")
+    assert client.post("/api/passport/sample", json={"name": "bill"}).json()["doc_type"] == "utility_bill"
+    assert client.post("/api/passport/sample", json={"name": "datapack"}).status_code == 400
+    imp = client.post("/api/import/sample", json={"name": "datapack"}).json()
+    assert len(imp["sheets"]) == 5 and round(client.get("/api/analysis").json()["total_loss"]) == 1_013_791
