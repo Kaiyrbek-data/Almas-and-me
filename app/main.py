@@ -1,0 +1,403 @@
+"""QazTwin Lite — веб-портал лёгкого цифрового двойника предприятия."""
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+
+from fastapi import FastAPI, File, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import storage
+from .ai import advisor, claude, extract
+from .engine.core import round_floats
+from .engine.industries import analyze_any
+from .engine.model import benchmarks
+from .engine.simulate import simulate
+from .enterprise import TEMPLATES, blank_enterprise, merge_import, slugify
+from .importers.excel_csv import ImportErrorRu, import_file
+from .live import detector
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC = ROOT / "static"
+DATAPACK = ROOT / "data" / "QazTwin_Lite_DataPack.xlsx"
+MAX_UPLOAD = 15 * 1024 * 1024
+COOKIE = "qt_session"
+DEMO_EMAIL = "demo@qaztwin.kz"
+DEMO_PASSWORD = "demo12345"
+
+app = FastAPI(title="QazTwin Lite", version="1.0")
+storage.init_db()
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        self.status, self.message = status, message
+
+
+@app.exception_handler(ApiError)
+async def _api_error(_: Request, exc: ApiError):
+    return JSONResponse({"error": exc.message}, status_code=exc.status)
+
+
+@app.exception_handler(Exception)
+async def _any_error(_: Request, exc: Exception):
+    return JSONResponse({"error": f"Внутренняя ошибка: {type(exc).__name__}: {exc}"}, status_code=500)
+
+
+# ---------------------------------------------------------------- auth ---
+
+def current_user(request: Request) -> int:
+    uid = storage.session_user(request.cookies.get(COOKIE))
+    if not uid:
+        raise ApiError(401, "Нужно войти в кабинет.")
+    return uid
+
+
+def current_enterprise(request: Request, eid: int | None) -> dict:
+    uid = current_user(request)
+    if eid is None:
+        lst = storage.list_enterprises(uid)
+        if not lst:
+            raise ApiError(404, "У вас ещё нет предприятия — создайте его или загрузите эталонный кейс.")
+        eid = lst[0]["id"]
+    ent = storage.get_enterprise(eid, uid)
+    if not ent:
+        raise ApiError(404, "Предприятие не найдено.")
+    return ent
+
+
+def _login_response(uid: int) -> JSONResponse:
+    tok = storage.new_session(uid)
+    resp = JSONResponse({"ok": True, "user": storage.get_user(uid), "enterprises": storage.list_enterprises(uid)})
+    resp.set_cookie(COOKIE, tok, httponly=True, samesite="lax", max_age=7 * 24 * 3600)
+    return resp
+
+
+@app.post("/api/register")
+async def register(body: dict):
+    email = str(body.get("email") or "").strip()
+    pw = str(body.get("password") or "")
+    if "@" not in email or len(email) < 5:
+        raise ApiError(400, "Введите корректный e-mail.")
+    if len(pw) < 6:
+        raise ApiError(400, "Пароль — минимум 6 символов.")
+    if storage.user_by_email(email):
+        raise ApiError(409, "Такой e-mail уже зарегистрирован — войдите.")
+    uid = storage.create_user(email, pw, str(body.get("name") or ""))
+    return _login_response(uid)
+
+
+@app.post("/api/login")
+async def login(body: dict):
+    uid = storage.check_user(str(body.get("email") or ""), str(body.get("password") or ""))
+    if not uid:
+        raise ApiError(401, "Неверный e-mail или пароль.")
+    return _login_response(uid)
+
+
+@app.post("/api/demo-login")
+async def demo_login():
+    """Вход в демо-кабинет с уже загруженным эталонным кейсом «АстанаБетонПром»."""
+    u = storage.user_by_email(DEMO_EMAIL)
+    uid = u["id"] if u else storage.create_user(DEMO_EMAIL, DEMO_PASSWORD, "Демо-технолог")
+    if not storage.list_enterprises(uid):
+        _create_from_datapack(uid)
+    return _login_response(uid)
+
+
+@app.post("/api/logout")
+async def logout(request: Request):
+    tok = request.cookies.get(COOKIE)
+    if tok:
+        storage.drop_session(tok)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE)
+    return resp
+
+
+@app.get("/api/me")
+async def me(request: Request):
+    uid = storage.session_user(request.cookies.get(COOKIE))
+    if not uid:
+        return {"user": None, "ai": claude.status()}
+    return {"user": storage.get_user(uid), "enterprises": storage.list_enterprises(uid), "ai": claude.status()}
+
+
+# ---------------------------------------------------------- предприятия ---
+
+def _create_from_datapack(uid: int) -> int:
+    res = import_file(DATAPACK.name, DATAPACK.read_bytes())
+    ent = merge_import(blank_enterprise("concrete_jbi"), res, DATAPACK.name)
+    return storage.save_enterprise(uid, ent)
+
+
+@app.post("/api/enterprises")
+async def create_enterprise(request: Request, body: dict):
+    uid = current_user(request)
+    if body.get("from_datapack"):
+        eid = _create_from_datapack(uid)
+    else:
+        industry = body.get("industry") or "concrete_jbi"
+        if industry not in TEMPLATES:
+            raise ApiError(400, "Неизвестная отрасль.")
+        name = str(body.get("name") or "").strip() or "Моё предприятие"
+        ent = blank_enterprise(industry, name)
+        # Шаблоны листов 3–4 дата-пака: сразу подставляем журнал выбранной отрасли.
+        src = body.get("copy_aux_from")
+        if src:
+            other = storage.get_enterprise(int(src), uid)
+            key = {"metal_fabrication": "metal", "flour_mill": "mill"}.get(industry)
+            if other and key and (other.get("aux") or {}).get(key):
+                ent["aux"] = {key: other["aux"][key]}
+                ent = merge_import(ent, {"parts": {key: other["aux"][key]["rows"],
+                                                   f"{key}_name": other["aux"][key].get("name")},
+                                         "sheets": []}, "шаблон из дата-пака")
+                ent["sources"] = []
+        eid = storage.save_enterprise(uid, ent)
+    return {"id": eid, "enterprises": storage.list_enterprises(uid)}
+
+
+@app.delete("/api/enterprises/{eid}")
+async def remove_enterprise(request: Request, eid: int):
+    uid = current_user(request)
+    storage.delete_enterprise(eid, uid)
+    return {"enterprises": storage.list_enterprises(uid)}
+
+
+@app.get("/api/enterprise")
+async def get_ent(request: Request, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    return {"enterprise": ent, "templates": {k: v["nodes"] for k, v in TEMPLATES.items()},
+            "industries": {k: v.get("name") for k, v in benchmarks().items()}}
+
+
+NUM_FIELDS = {
+    "schedule": {"shifts": (1, 3), "shift_hours": (1, 12), "days_per_month": (1, 31), "first_shift_start": (0, 23.99)},
+    "tariffs": {"day": (0, 1000), "night": (0, 1000), "day_start": (0, 23), "day_end": (1, 24)},
+    "economics": {"price_per_unit": (0, 1e9), "raw_cost_per_unit": (0, 1e9), "payroll_month": (0, 1e12),
+                  "headcount": (0, 100000), "avg_salary": (0, 1e9), "planned_cost_per_unit": (0, 1e9),
+                  "nominal_output_per_day": (0, 1e9), "defect_norm": (0, 0.99), "unplanned_repair_cost": (0, 1e12),
+                  "repair_downtime_days": (0, 365), "downtime_hours_month": (0, 744)},
+}
+NODE_NUM = {"power_kw": (0, 100000), "capacity_per_hour": (0, 1e7), "motohours": (0, 1e7),
+            "maintenance_interval": (0, 1e7), "diagnostics_at": (0, 1e7), "cycles_per_day": (0, 4),
+            "cycle_hours": (0, 24), "cycle_kwh": (0, 1e7), "idle_hours_per_day": (0, 24)}
+SECTION_RU = {"schedule": "График", "tariffs": "Тарифы", "economics": "Экономика"}
+
+
+def _coerce(v, lo, hi, label, errors):
+    if v is None or v == "":
+        return None
+    try:
+        x = float(str(v).replace(",", ".").replace(" ", "").replace(" ", ""))
+    except ValueError:
+        errors.append(f"{label}: «{v}» — не число.")
+        return None
+    if not lo <= x <= hi:
+        errors.append(f"{label}: {x:g} вне допустимого диапазона {lo:g}…{hi:g}.")
+    return x
+
+
+def validate_enterprise(data: dict) -> dict:
+    errors = []
+    name = str(data.get("name") or "").strip()
+    if not name:
+        errors.append("Укажите название предприятия.")
+    for sec, fields in NUM_FIELDS.items():
+        part = data.get(sec) or {}
+        for f, (lo, hi) in fields.items():
+            if f in part:
+                part[f] = _coerce(part[f], lo, hi, f"{SECTION_RU[sec]} → {f}", errors)
+        data[sec] = part
+    if "defect_norm" in data["economics"] and data["economics"]["defect_norm"] is not None \
+            and data["economics"]["defect_norm"] > 0.99:
+        errors.append("Норма брака указывается долей (0,02 = 2%).")
+    nodes = data.get("nodes") or []
+    if not 1 <= len(nodes) <= 15:
+        errors.append("В цепочке должно быть от 1 до 15 узлов.")
+    ids = set()
+    for i, n in enumerate(nodes, 1):
+        if not str(n.get("name") or "").strip():
+            errors.append(f"Узел {i}: укажите название.")
+        n["id"] = n.get("id") or f"node_{i}_{slugify(n.get('name', 'unit'))}"
+        if n["id"] in ids:
+            errors.append(f"Узел {i}: идентификатор {n['id']} повторяется.")
+        ids.add(n["id"])
+        for f, (lo, hi) in NODE_NUM.items():
+            if f in n:
+                n[f] = _coerce(n[f], lo, hi, f"Узел «{n.get('name')}» → {f}", errors)
+        th = n.get("thresholds") or {}
+        for f in list(th):
+            th[f] = _coerce(th[f], -1e6, 1e6, f"Узел «{n.get('name')}» → порог {f}", errors)
+        if n.get("cycle_starts"):
+            n["cycle_starts"] = [float(x) for x in n["cycle_starts"] if x is not None]
+    if errors:
+        raise ApiError(422, " ".join(errors))
+    if data["schedule"].get("shifts") is not None:
+        data["schedule"]["shifts"] = int(data["schedule"]["shifts"])
+    if data["schedule"].get("days_per_month") is not None:
+        data["schedule"]["days_per_month"] = int(data["schedule"]["days_per_month"])
+    return data
+
+
+@app.put("/api/enterprise")
+async def put_ent(request: Request, body: dict, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    uid = current_user(request)
+    merged = copy.deepcopy(ent)
+    for k in ("name", "industry", "product_unit", "schedule", "tariffs", "economics", "nodes"):
+        if k in body:
+            merged[k] = body[k]
+    merged = validate_enterprise(merged)
+    merged["slug"] = merged.get("slug") or slugify(merged["name"])
+    storage.save_enterprise(uid, merged, ent["id"])
+    return {"enterprise": storage.get_enterprise(ent["id"], uid)}
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    content = await file.read()
+    if len(content) > MAX_UPLOAD:
+        raise ApiError(413, "Файл больше 15 МБ.")
+    if not content:
+        raise ApiError(400, "Файл пустой.")
+    return content
+
+
+@app.post("/api/import")
+async def import_data(request: Request, file: UploadFile = File(...), eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    uid = current_user(request)
+    content = await _read_upload(file)
+    try:
+        res = import_file(file.filename or "file", content)
+    except ImportErrorRu as exc:
+        raise ApiError(400, str(exc)) from exc
+    merged = merge_import(ent, res, file.filename or "file")
+    storage.save_enterprise(uid, merged, ent["id"])
+    return {"sheets": res["sheets"], "enterprise": storage.get_enterprise(ent["id"], uid)}
+
+
+@app.post("/api/passport")
+async def passport(request: Request, file: UploadFile = File(...)):
+    current_user(request)
+    content = await _read_upload(file)
+    try:
+        res = extract.extract_passport(content, file.filename or "")
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from exc
+    res["node_patch"] = extract.fields_to_node_patch(res["fields"])
+    return res
+
+
+@app.post("/api/passport/apply")
+async def passport_apply(request: Request, body: dict, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    uid = current_user(request)
+    node_id, patch = body.get("node_id"), body.get("patch") or {}
+    node = next((n for n in ent["nodes"] if n["id"] == node_id), None)
+    if not node:
+        raise ApiError(404, "Выберите узел цепочки, к которому относится паспорт.")
+    th = {**(node.get("thresholds") or {}), **(patch.pop("thresholds", None) or {})}
+    node.update(patch)
+    node["thresholds"] = th
+    storage.save_enterprise(uid, validate_enterprise(ent), ent["id"])
+    return {"enterprise": storage.get_enterprise(ent["id"], uid)}
+
+
+# ------------------------------------------------------------- расчёты ---
+
+@app.get("/api/analysis")
+async def analysis(request: Request, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    return round_floats(analyze_any(ent))
+
+
+@app.get("/api/advice")
+async def advice(request: Request, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    return round_floats(advisor.advise(analyze_any(ent)))
+
+
+@app.post("/api/simulate")
+async def simulate_api(request: Request, body: dict, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    if ent.get("industry") != "concrete_jbi" and not ent.get("journal"):
+        raise ApiError(400, "Симулятор работает для производственной линии с журналом выпуска (кейс ЖБИ).")
+    return round_floats(simulate(ent, body.get("params") or {}))
+
+
+@app.get("/api/benchmarks")
+async def get_benchmarks():
+    return benchmarks()
+
+
+# ------------------------------------------------------------ Pro / Live ---
+
+@app.post("/webhook")
+async def webhook(request: Request):
+    """Приём телеметрии (формат iot_emulator.py). Узел автоматически переходит в Live Stream."""
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"accepted": False, "error": "Тело запроса — не JSON."}, status_code=400)
+    try:
+        return detector.ingest(payload)
+    except detector.TelemetryError as exc:
+        return JSONResponse({"accepted": False, "error": str(exc)}, status_code=400)
+
+
+@app.get("/api/live")
+async def live(request: Request, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    st = detector.live_state(ent["id"])
+    st["modes"] = {n["id"]: n.get("mode", "manual") for n in ent["nodes"]}
+    st["slug"] = ent.get("slug")
+    return st
+
+
+@app.post("/api/live/simulate")
+async def live_simulate(request: Request, body: dict, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    action = body.get("action", "start")
+    if action == "stop":
+        detector.stop_emulator(ent["id"])
+    elif action == "reset":
+        detector.reset_live(ent["id"], ent)
+    else:
+        node_id = body.get("node_id") or "node_2_vibropress"
+        if not any(n["id"] == node_id for n in ent["nodes"]):
+            raise ApiError(400, f"Узла {node_id} нет в цепочке.")
+        detector.start_emulator(ent["id"], node_id, float(body.get("interval") or 2.0), int(body.get("anomaly_after") or 3))
+    return detector.live_state(ent["id"]) | {"ok": True}
+
+
+@app.post("/api/node-mode")
+async def node_mode(request: Request, body: dict, eid: int | None = Query(None)):
+    ent = current_enterprise(request, eid)
+    uid = current_user(request)
+    for n in ent["nodes"]:
+        if n["id"] == body.get("node_id"):
+            n["mode"] = "live" if body.get("mode") == "live" else "manual"
+    storage.save_enterprise(uid, ent, ent["id"])
+    return {"ok": True}
+
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "ai": claude.status()}
+
+
+# ---------------------------------------------------------------- UI ---
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/")
+async def index():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    return Response(status_code=204)
