@@ -1,0 +1,35 @@
+{
+  "meta": {
+    "version": "1.1",
+    "country": "Kazakhstan",
+    "currency": "KZT",
+    "source": "Условные отраслевые ориентиры для хакатона QazTwin Lite (не нормативный документ)",
+    "units_note": "Все поля *_pct — в процентах (2.0 = 2%). В Excel дата-пака доля брака хранится в долях единицы (0.02 = 2%)."
+  },
+  "industries": {
+    "concrete_jbi": {
+      "name": "Производство ЖБИ и тротуарной плитки",
+      "defect_rate_norm_pct": 2.0,
+      "specific_energy_kwh_per_m2": 1.2,
+      "target_oee_pct": 78.0,
+      "maintenance_interval_motohours": 500,
+      "avg_monthly_salary_kzt": 450000
+    },
+    "metal_fabrication": {
+      "name": "Цех металлоконструкций",
+      "defect_rate_norm_pct": 1.5,
+      "specific_energy_kwh_per_ton": 420.0,
+      "target_oee_pct": 75.0,
+      "maintenance_interval_motohours": 600,
+      "avg_monthly_salary_kzt": 480000
+    },
+    "flour_mill": {
+      "name": "Мельничный комплекс",
+      "flour_yield_norm_pct": 75.0,
+      "specific_energy_kwh_per_ton": 82.0,
+      "target_oee_pct": 85.0,
+      "maintenance_interval_motohours": 1000,
+      "avg_monthly_salary_kzt": 410000
+    }
+  }
+}
